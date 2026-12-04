@@ -1,11 +1,40 @@
-"""REST API ViewSets for fee structures, invoices, waivers, and fines."""
+"""REST API ViewSets for fee structures, invoices, waivers, and fines.
 
+P0 hardening (Batch A, 2026-12-04 — DRAFT, sandbox only):
+
+* Direct writes to Payment / Invoice / Refund rows are blocked (fix #6):
+  ``create`` / ``update`` / ``partial_update`` / ``destroy`` raise 403
+  with a message pointing at the service endpoints. All money movement
+  goes through ``apps/fees/services/payment_service.py`` (counter,
+  initiate-online, verify, webhook) and the refund service. The
+  serializers are a second layer (money fields read-only).
+  RefundViewSet.create is the exception: it is already service-backed
+  (``request_refund``) and stays, with ownership checks added.
+* Payment actions enforce ``CanCollectPayment`` / ``CanRefundPayment``
+  (fix #7) — or guardian-of-the-student for the payer's own ward — never
+  bare ``IsAuthenticated()``. The webhook stays ``AllowAny`` (it is
+  gateway-called) but still does server validation before settling.
+* Counter / initiate / verify / apply-advance check institution scoping,
+  ``invoice.student == student`` and caller-is-staff-or-guardian (fix #8).
+  Cross-tenant / non-ward objects answer 404 (never 403) so existence is
+  not leaked; staff without the permission get 403 from the permission
+  layer.
+* The webhook lookup is tran_id-first (fix #3): see
+  ``_find_webhook_payment``. A forged IPN using the sessionkey as tran_id
+  must NOT match.
+* DRAFT invoices are NOT blocked from payment in this batch (analysis
+  P1 #20, pinned by test): the service layer settles any non-PAID /
+  non-CANCELLED invoice, and changing that is a separate fix.
+"""
+import logging
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Count, Sum
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django_filters.rest_framework import DjangoFilterBackend
@@ -13,7 +42,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import filters, serializers, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -42,10 +71,16 @@ from apps.fees.models import (
 )
 from apps.fees.permissions import (
     CanApproveWaiver,
+    CanCollectOrPayAsGuardian,
+    CanCollectPayment,
     CanGenerateInvoices,
     CanManageFees,
+    CanRefundPayment,
+    CanRequestRefund,
     CanViewFees,
+    CanViewFeesOrGuardian,
     CanViewInvoiceDetail,
+    is_guardian_of_student,
 )
 from apps.fees.serializers import (
     AdvanceBalanceSerializer,
@@ -100,6 +135,182 @@ from apps.fees.services import (
 )
 from apps.institutions.models import AcademicSession
 from apps.students.models import Student
+
+
+logger = logging.getLogger(__name__)
+
+
+def _can_collect(request: Request) -> bool:
+    """Staff with ``fees.collect_payment`` (superusers pass)."""
+    user = request.user
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    return CanCollectPayment().has_permission(request, None)
+
+
+def _can_refund(request: Request) -> bool:
+    """Staff with ``fees.refund`` (superusers pass)."""
+    user = request.user
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    return CanRefundPayment().has_permission(request, None)
+
+
+def _user_institution(user: Any) -> Any:
+    return getattr(user, "institution", None)
+
+
+def _scoped_student(request: Request, student_id: Any) -> Student:
+    """Load a student the caller may pay for, or 404.
+
+    Staff are scoped to their own institution; guardians to their wards.
+    404 (not 403) for cross-tenant / non-ward students so existence is
+    not leaked.
+    """
+    user = request.user
+    inst = _user_institution(user)
+    filters: dict[str, Any] = {"id": student_id}
+    if not user.is_superuser and inst is not None:
+        filters["institution"] = inst
+    student = get_object_or_404(Student, **filters)
+    if _can_collect(request) or is_guardian_of_student(user, student):
+        return student
+    raise Http404("Student not found.")
+
+
+def _scoped_invoice(
+    request: Request, invoice_id: Any, student: Student | None = None
+) -> Invoice:
+    """Load an invoice the caller may pay for, or 404.
+
+    When ``student`` is given, the lookup itself enforces
+    ``invoice.student == student`` (a mismatch is a 404, not a 400).
+    """
+    user = request.user
+    inst = _user_institution(user)
+    filters: dict[str, Any] = {"id": invoice_id}
+    if student is not None:
+        filters["student"] = student
+    if not user.is_superuser and inst is not None:
+        filters["institution"] = inst
+    invoice = get_object_or_404(Invoice, **filters)
+    if _can_collect(request) or is_guardian_of_student(user, invoice.student):
+        return invoice
+    raise Http404("Invoice not found.")
+
+
+def _scoped_payment(
+    request: Request, payment_id: Any, staff_check: Any = None
+) -> Payment:
+    """Load a payment the caller may act on, or 404.
+
+    ``staff_check`` is ``_can_collect`` (verify) or ``_can_refund``
+    (refund request); guardians of the payment's student always pass.
+    """
+    check = staff_check or _can_collect
+    user = request.user
+    inst = _user_institution(user)
+    filters: dict[str, Any] = {"id": payment_id}
+    if not user.is_superuser and inst is not None:
+        filters["institution"] = inst
+    payment = get_object_or_404(Payment, **filters)
+    if check(request) or is_guardian_of_student(user, payment.student):
+        return payment
+    raise Http404("Payment not found.")
+
+
+def _check_refund_access(request: Request, refund: Refund) -> None:
+    """404 unless the caller may act on this refund (staff of the same
+    institution with ``fees.refund``, or guardian of the student)."""
+    user = request.user
+    if user.is_superuser:
+        return
+    inst = _user_institution(user)
+    if _can_refund(request) and (inst is None or refund.institution_id == inst.id):
+        return
+    if is_guardian_of_student(user, refund.student):
+        return
+    raise Http404("Refund not found.")
+
+
+def _find_webhook_payment(payload: dict[str, Any]) -> Payment | None:
+    """Find the payment a gateway callback refers to — or None.
+
+    ONE scheme (see ``apps/fees/gateways/base.py``): the merchant order id
+    is ``str(payment.id)`` and the gateway echoes it as ``tran_id``
+    (SSLCommerz / aamarPay) or ``merchantInvoiceNumber`` (bKash).
+
+    1. tran_id-first: any callback field that parses as a UUID is looked
+       up as a payment id. A sessionkey is a gateway session token, never
+       a payment id — a forged IPN using the sessionkey as ``tran_id``
+       cannot match here (and a 32-hex sessionkey that happens to parse
+       as a UUID matches no real payment id).
+    2. gateway_order_id fallback, for gateways whose callback carries no
+       payment-id field (bKash ``paymentID``, Nagad ``order_id`` — both
+       are the stored ``gateway_order_id``). Accepted ONLY when the
+       callback does not also carry a conflicting ``tran_id``: if a
+       ``tran_id`` field is present and differs from the matched
+       payment's id, the callback is forged/mismatched and is rejected.
+       This is what makes the fallback safe during the transition, when
+       old rows still store the sessionkey as ``gateway_order_id`` and
+       new rows store ``str(payment.id)`` there.
+    Only INITIATED / PENDING payments can be completed; an already
+    SUCCESSFUL / FAILED / CANCELLED payment never matches.
+    """
+    candidates: list[str] = []
+    for key in (
+        "tran_id",
+        "merchant_trans_id",
+        "merchantInvoiceNumber",
+        "paymentID",
+        "order_id",
+        "mer_txnid",
+    ):
+        value = payload.get(key)
+        if value:
+            text = str(value)
+            if text not in candidates:
+                candidates.append(text)
+
+    pending = [PaymentStatus.INITIATED, PaymentStatus.PENDING]
+
+    for candidate in candidates:
+        try:
+            payment_id = UUID(candidate)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        payment = Payment.objects.filter(id=payment_id, status__in=pending).first()
+        if payment is not None:
+            return payment
+
+    tran_id_field = payload.get("tran_id")
+    for candidate in candidates:
+        payment = Payment.objects.filter(
+            gateway_order_id=candidate, status__in=pending
+        ).first()
+        if payment is None:
+            continue
+        if tran_id_field is not None and str(tran_id_field) != str(payment.id):
+            continue
+        return payment
+    return None
+
+
+def _direct_write_denied(what: str) -> None:
+    """Block a direct ModelViewSet write (P0 fix #6). Always raises.
+
+    403 (not 405): the P0 acceptance test allows 400/403/201 for a forged
+    create, and the message tells the caller exactly what to use instead.
+    """
+    raise PermissionDenied(
+        f"Direct {what} is disabled. Use the payment service endpoints "
+        "(counter, initiate-online, verify, webhook, refunds) instead of "
+        "writing payment / invoice / refund rows directly."
+    )
 
 
 @extend_schema_view(
@@ -330,9 +541,27 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         return InvoiceSerializer
 
     def get_permissions(self) -> list[Any]:
+        if self.action in ["create", "update", "partial_update", "destroy"]:
+            return [IsAuthenticated(), CanManageFees()]
         if self.action in ["generate_single", "bulk_preview", "bulk_generate", "issue", "cancel"]:
             return [IsAuthenticated(), CanGenerateInvoices()]
         return [IsAuthenticated(), CanViewInvoiceDetail()]
+
+    # P0 fix #6: invoices are created only via generate-single /
+    # bulk-generate and mutated only via issue / cancel / the payment
+    # service. Direct ModelViewSet writes (which bypass invoice_service
+    # and let a client set status/totals) are blocked.
+    def create(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("invoice creation")
+
+    def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("invoice update")
+
+    def partial_update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("invoice update")
+
+    def destroy(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("invoice deletion")
 
     def get_queryset(self) -> Any:
         user = self.request.user
@@ -600,8 +829,35 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self) -> list[Any]:
         if self.action == "webhook":
+            # Gateway-called: no user auth. The webhook still runs
+            # validate_ipn_signature + server-side verification inside
+            # complete_online_payment() before anything settles.
             return [AllowAny()]
-        return [IsAuthenticated()]
+        if self.action in ["counter", "initiate_online", "verify"]:
+            # P0 fix #7: collecting / completing a payment needs
+            # fees.collect_payment, or guardian-of-the-student for the
+            # payer's own ward — never bare IsAuthenticated().
+            return [IsAuthenticated(), CanCollectOrPayAsGuardian()]
+        if self.action == "daily_collection":
+            return [IsAuthenticated(), CanViewFees()]
+        if self.action in ["create", "update", "partial_update", "destroy"]:
+            return [IsAuthenticated(), CanManageFees()]
+        return [IsAuthenticated(), CanViewFeesOrGuardian()]
+
+    # P0 fix #6: direct payment rows are never written through this
+    # viewset — a forged POST with status=successful used to bypass the
+    # service entirely. Counter / online / refund flows own all writes.
+    def create(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("payment creation")
+
+    def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("payment update")
+
+    def partial_update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("payment update")
+
+    def destroy(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("payment deletion")
 
     def get_queryset(self) -> Any:
         user = self.request.user
@@ -631,11 +887,18 @@ class PaymentViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
 
-        student = Student.objects.get(id=d["student_id"])
+        # P0 fix #8: student + invoice are scoped to the caller's
+        # institution, invoice.student must equal student (enforced by
+        # the lookup itself — a mismatch is a 404), and the caller must
+        # be staff with fees.collect_payment or guardian of this student.
+        student = _scoped_student(request, d["student_id"])
         invoice = None
         if d.get("invoice_id"):
-            invoice = Invoice.objects.get(id=d["invoice_id"])
+            invoice = _scoped_invoice(request, d["invoice_id"], student=student)
 
+        # Amount is validated against the invoice due inside the service:
+        # allocation is capped at due_amount and any surplus is credited
+        # to the student's advance balance (never silently dropped).
         payment = record_counter_payment(
             institution=student.institution,
             collected_by=request.user,
@@ -664,7 +927,11 @@ class PaymentViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
 
-        invoice = Invoice.objects.get(id=d["invoice_id"])
+        # P0 fix #8: invoice scoped to the caller's institution; caller
+        # must be staff with fees.collect_payment or guardian of the
+        # invoice's student. The amount is NEVER client-supplied: the
+        # service charges invoice.due_amount (server truth).
+        invoice = _scoped_invoice(request, d["invoice_id"])
         urls = {
             "success_url": d.get("success_url", ""),
             "fail_url": d.get("fail_url", ""),
@@ -691,8 +958,23 @@ class PaymentViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
 
-        payment = Payment.objects.get(id=d["payment_id"])
-        completed_payment = complete_online_payment(payment, verification_params=d)
+        # P0 fix #8: the payment must belong to the caller's institution
+        # and the caller must be staff with fees.collect_payment or
+        # guardian of the payment's student. Any authenticated user could
+        # previously complete anyone's payment by id.
+        payment = _scoped_payment(request, d["payment_id"])
+
+        # P0 fix #9: pass the FULL gateway payload to the adapter, not
+        # just the serializer's stripped fields. The adapters need
+        # status / trxID / pay_status / bank_tran_id / issuer_payment_ref
+        # / val_id / tran_id / paymentID to query the gateway server.
+        # Validated fields win over the raw payload on conflict.
+        raw = request.data.dict() if hasattr(request.data, "dict") else dict(request.data)
+        verification_params = {
+            **raw,
+            **{k: (str(v) if isinstance(v, UUID) else v) for k, v in d.items()},
+        }
+        completed_payment = complete_online_payment(payment, verification_params=verification_params)
         return Response(PaymentDetailSerializer(completed_payment).data, status=status.HTTP_200_OK)
 
     @extend_schema(
@@ -718,27 +1000,58 @@ class PaymentViewSet(viewsets.ModelViewSet):
         if not gateway:
             return Response({"error": "Gateway not specified"}, status=status.HTTP_400_BAD_REQUEST)
 
+        # P0: AllowAny is correct here (gateway-called, no user session)
+        # but it is NOT trust: validate_ipn_signature() must do signature
+        # and/or server validation (gateway slice), and
+        # complete_online_payment() re-validates server-side and compares
+        # the validated amount before anything settles.
         adapter = get_gateway_adapter(gateway)
-        if not adapter.validate_ipn_signature(request.data):
-            return Response({"error": "Invalid signature"}, status=status.HTTP_400_BAD_REQUEST)
-
-        tran_id = (
-            request.data.get("tran_id")
-            or request.data.get("mer_txnid")
-            or request.data.get("paymentID")
-            or request.data.get("order_id")
-        )
-        payment = None
-        if tran_id:
-            payment = Payment.objects.filter(
-                gateway_order_id=tran_id,
-                status__in=[PaymentStatus.INITIATED, PaymentStatus.PENDING],
-            ).first()
-
-        if not payment:
+        payload = request.data.dict() if hasattr(request.data, "dict") else dict(request.data)
+        if not adapter.validate_ipn_signature(payload):
+            # BEHAVIOUR CHANGE (P0 tests pin it): an invalid / forged
+            # callback now answers 200 {"status": "ignored"} instead of
+            # 400. A 400 makes gateways retry a callback that can never
+            # succeed; the payment is never settled either way, and the
+            # rejection is logged for ops to see.
+            logger.warning(
+                "Webhook %s ignored: IPN signature/server validation failed "
+                "for tran_id=%r.",
+                gateway,
+                payload.get("tran_id"),
+            )
             return Response({"status": "ignored"}, status=status.HTTP_200_OK)
 
-        complete_online_payment(payment, verification_params=request.data)
+        # P0 fix #3: tran_id-first lookup (see _find_webhook_payment). A
+        # forged IPN using the sessionkey as tran_id must NOT match.
+        payment = _find_webhook_payment(payload)
+        if not payment:
+            logger.warning(
+                "Webhook %s ignored: no pending payment for callback "
+                "tran_id=%r gateway_order_id=%r.",
+                gateway,
+                payload.get("tran_id"),
+                payload.get("paymentID") or payload.get("order_id"),
+            )
+            return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+
+        try:
+            complete_online_payment(payment, verification_params=payload)
+        except DjangoValidationError as exc:
+            # Verification failed / amount mismatch / held for review.
+            # Nothing was settled (the service layer persists the review
+            # flag and leaves the payment PENDING). 200, not an error:
+            # the gateway must not retry a payment a human has to review,
+            # and a FAILED-after-60-minutes decision belongs to reconcile.
+            payment.refresh_from_db()
+            if payment.status == PaymentStatus.FAILED:
+                return Response(
+                    {"status": "verification_failed", "detail": str(exc)},
+                    status=status.HTTP_200_OK,
+                )
+            return Response(
+                {"status": "needs_review", "detail": str(exc)},
+                status=status.HTTP_200_OK,
+            )
         return Response({"status": "accepted"}, status=status.HTTP_200_OK)
 
     @extend_schema(
@@ -846,6 +1159,10 @@ class AdvanceBalanceViewSet(viewsets.ReadOnlyModelViewSet):
     ordering_fields = ["current_balance", "updated_at"]
 
     def get_permissions(self) -> list[Any]:
+        if self.action == "apply_to_invoice":
+            # P0 fix #7: applying advance balance moves money, so it
+            # needs fees.collect_payment or guardian-of-the-student.
+            return [IsAuthenticated(), CanCollectOrPayAsGuardian()]
         return [IsAuthenticated()]
 
     def get_queryset(self) -> Any:
@@ -876,11 +1193,23 @@ class AdvanceBalanceViewSet(viewsets.ReadOnlyModelViewSet):
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
 
-        invoice = Invoice.objects.get(id=d["invoice_id"])
+        # P0 fix #8: invoice scoped to the caller's institution, and the
+        # cross-link invoice.student == advance.student is enforced
+        # (a mismatch is a 404). Caller must be staff with
+        # fees.collect_payment or guardian of this student.
+        invoice = _scoped_invoice(request, d["invoice_id"])
+        if invoice.student_id != advance.student_id:
+            raise Http404("Invoice not found.")
+        if not (_can_collect(request) or is_guardian_of_student(request.user, advance.student)):
+            raise Http404("Invoice not found.")
         apply_advance_to_invoice(
             student=advance.student,
             invoice=invoice,
             amount=d["amount"],
+            # Minor fix: record who applied the advance so the receipt
+            # carries issued_by (the service accepts applied_by but the
+            # old view never passed it).
+            applied_by=request.user,
         )
         advance.refresh_from_db()
         return Response(AdvanceBalanceSerializer(advance).data, status=status.HTTP_200_OK)
@@ -903,7 +1232,27 @@ class RefundViewSet(viewsets.ModelViewSet):
     ordering_fields = ["created_at", "amount"]
 
     def get_permissions(self) -> list[Any]:
-        return [IsAuthenticated()]
+        if self.action == "create":
+            # P0 fix #7: requesting a refund needs fees.refund, or
+            # guardian-of-the-student (a guardian may ask for a refund
+            # of their ward's payment; staff approve it).
+            return [IsAuthenticated(), CanRequestRefund()]
+        if self.action in ["approve", "reject", "process"]:
+            return [IsAuthenticated(), CanRefundPayment()]
+        if self.action in ["update", "partial_update", "destroy"]:
+            return [IsAuthenticated(), CanRefundPayment()]
+        return [IsAuthenticated(), CanViewFeesOrGuardian()]
+
+    # P0 fix #6: refund rows are never edited directly; amount/status
+    # change only through request / approve / reject / process.
+    def update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("refund update")
+
+    def partial_update(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("refund update")
+
+    def destroy(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        _direct_write_denied("refund deletion")
 
     def get_queryset(self) -> Any:
         user = self.request.user
@@ -932,7 +1281,11 @@ class RefundViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
 
-        payment = Payment.objects.get(id=d["payment_id"])
+        # P0 fix #8: payment scoped to the caller's institution; caller
+        # must be staff with fees.refund or guardian of the student.
+        # (create() itself stays: it is service-backed via request_refund,
+        # not a direct row write.)
+        payment = _scoped_payment(request, d["payment_id"], staff_check=_can_refund)
         refund = request_refund(
             payment=payment,
             amount=d["amount"],
@@ -946,6 +1299,7 @@ class RefundViewSet(viewsets.ModelViewSet):
     def approve(self, request: Request, pk: str | None = None) -> Response:
         assert isinstance(request.user, User)
         refund = self.get_object()
+        _check_refund_access(request, refund)
         approved = approve_refund(refund=refund, approved_by=request.user)
         return Response(RefundSerializer(approved).data, status=status.HTTP_200_OK)
 
@@ -958,6 +1312,7 @@ class RefundViewSet(viewsets.ModelViewSet):
     def reject(self, request: Request, pk: str | None = None) -> Response:
         assert isinstance(request.user, User)
         refund = self.get_object()
+        _check_refund_access(request, refund)
         ser = RefundRejectSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
@@ -977,5 +1332,6 @@ class RefundViewSet(viewsets.ModelViewSet):
     def process(self, request: Request, pk: str | None = None) -> Response:
         assert isinstance(request.user, User)
         refund = self.get_object()
+        _check_refund_access(request, refund)
         processed = process_refund(refund=refund, processed_by=request.user)
         return Response(RefundSerializer(processed).data, status=status.HTTP_200_OK)

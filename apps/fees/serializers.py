@@ -270,6 +270,13 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "total_payable",
             "paid_amount",
             "due_amount",
+            # P0 fix #6: invoice lifecycle is service-owned. A client must
+            # never flip status (e.g. to PAID) or forge paid_date directly;
+            # issue/cancel/settle go through invoice_service /
+            # payment_service. (Direct InvoiceViewSet writes are also
+            # blocked in views.py.)
+            "status",
+            "paid_date",
             "pdf_receipt",
             "created_at",
             "updated_at",
@@ -434,6 +441,13 @@ class PaymentSerializer(serializers.ModelSerializer):
             "gateway_order_id",
             "idempotency_key",
             "payment_date",
+            # P0 fix #10/#12 (models slice adds the field; migration
+            # 0003_payment_completed_at): gateway-confirmed completion
+            # time, server-set only in complete_online_payment(). Exposed
+            # here so guardian / counter / receipt responses carry it;
+            # payment_date keeps its meaning (initiation time for online
+            # payments, collection time at the counter).
+            "completed_at",
             "received_by",
             "received_by_name",
             "gateway_payload",
@@ -442,7 +456,28 @@ class PaymentSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "institution", "created_at", "updated_at"]
+        # P0 fix #6 (defence in depth behind the view-level block of
+        # direct Payment create/update/destroy): no client may ever set
+        # the money fields. All writes go through the payment service
+        # (counter / initiate-online / verify / webhook / refunds).
+        # "student", "invoice", "payment_method", "notes" stay writable
+        # only so the serializer shape is unchanged for any future
+        # service-backed write path; they cannot settle anything alone.
+        read_only_fields = [
+            "id",
+            "institution",
+            "status",
+            "amount",
+            "payment_date",
+            "completed_at",
+            "transaction_id",
+            "gateway_order_id",
+            "gateway_payload",
+            "idempotency_key",
+            "received_by",
+            "created_at",
+            "updated_at",
+        ]
 
     def get_receipt_number(self, obj: Payment) -> str | None:
         receipt = getattr(obj, "receipt", None)
@@ -503,11 +538,29 @@ class OnlinePaymentInitiateResponseSerializer(serializers.Serializer):
 
 
 class OnlinePaymentVerifySerializer(serializers.Serializer):
+    # P0 fix #9: the old field set stripped exactly the fields the
+    # adapters need, so verify() could never succeed for bKash / Nagad /
+    # aamarPay. These fields are UNTRUSTED claims (ids used to query the
+    # gateway server, never a verdict): the adapters verify server-side
+    # and the service layer compares the validated amount before settling.
+    # The verify view additionally passes the FULL raw gateway payload to
+    # complete_online_payment() — the validated fields below are the
+    # documented subset, not the whole input.
     payment_id = serializers.UUIDField(required=True)
     val_id = serializers.CharField(required=False, allow_blank=True, default="")
     payment_id_gateway = serializers.CharField(required=False, allow_blank=True, default="")
     payment_ref_id = serializers.CharField(required=False, allow_blank=True, default="")
     merchant_trans_id = serializers.CharField(required=False, allow_blank=True, default="")
+    status = serializers.CharField(required=False, allow_blank=True, default="")
+    trxID = serializers.CharField(required=False, allow_blank=True, default="")
+    pay_status = serializers.CharField(required=False, allow_blank=True, default="")
+    bank_tran_id = serializers.CharField(required=False, allow_blank=True, default="")
+    issuer_payment_ref = serializers.CharField(required=False, allow_blank=True, default="")
+    tran_id = serializers.CharField(required=False, allow_blank=True, default="")
+    paymentID = serializers.CharField(required=False, allow_blank=True, default="")
+    order_id = serializers.CharField(required=False, allow_blank=True, default="")
+    pg_txnid = serializers.CharField(required=False, allow_blank=True, default="")
+    mer_txnid = serializers.CharField(required=False, allow_blank=True, default="")
 
 
 class AdvanceTransactionSerializer(serializers.ModelSerializer):
@@ -590,6 +643,9 @@ class RefundSerializer(serializers.ModelSerializer):
             "id",
             "institution",
             "status",
+            # P0 fix #6: refund amounts are set by request_refund() via
+            # RefundCreateSerializer, never by editing a Refund row.
+            "amount",
             "requested_by",
             "approved_by",
             "processed_at",

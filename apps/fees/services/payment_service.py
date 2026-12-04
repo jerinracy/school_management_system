@@ -1,7 +1,59 @@
-"""Core payment collection, allocation, online gateway verification, and advance balances."""
+"""Core payment collection, allocation, online gateway verification, and advance balances.
 
+P0 hardening (Batch A, 2026-12-04 — DRAFT, sandbox only). See the P0 plan
+(~/workspace/your_files/p0-payment-blockers-plan.md) and the analysis
+§4 P0 #1-7, §8.4. Rules enforced here:
+
+* Server validation is the only source of truth. ``complete_online_payment``
+  settles only when the gateway adapter's server-side ``verify()`` returns
+  ``is_valid=True`` AND a server-validated amount is present and equals
+  ``payment.amount`` exactly (initiate always charges the full invoice due,
+  so there is no legitimate partial online payment in this flow).
+  A mismatch — or a verification result with no validated amount — never
+  settles: the payment stays PENDING, is flagged for manual review in
+  ``gateway_payload`` (``amount_mismatch`` / ``amount_unverified`` /
+  ``needs_manual_review``), and a ``ValidationError`` is raised.
+* ``completed_at`` (gateway-confirmed time) is set ONLY here, on successful
+  server verification / webhook. ``payment_date`` is the initiation time
+  and is never overwritten. (``Payment.completed_at`` is added by the
+  models slice: migration 0003_payment_completed_at, nullable DateTimeField.)
+* Review / failure flags are persisted in their OWN transaction BEFORE any
+  ``ValidationError`` is raised. Raising inside the settlement transaction
+  would roll the flag back — the old code marked FAILED and then raised, so
+  the FAILED status never persisted and the payment silently stayed PENDING
+  with no audit trail.
+* A failed verification (``is_valid=False``) does NOT mark the payment
+  FAILED here. The adapter collapses "gateway unreachable" and "gateway
+  said INVALID" into the same ``is_valid=False``, so this layer cannot tell
+  a transient outage from a definitive rejection. The payment stays PENDING
+  with the failure recorded in ``gateway_payload``; the reconciliation task
+  (``apps/fees/tasks.py``) owns the FAILED transition, and only after
+  server validation was actually attempted with a real ``val_id`` and
+  returned a definitive failure on a payment older than 60 minutes.
+* ``initiate_online_payment`` stores the merchant order id
+  (``str(payment.id)`` for SSLCommerz/aamarPay; gateway paymentID for
+  bKash) in ``gateway_order_id`` and the gateway session token separately
+  (``session_id`` in ``gateway_payload``) — never the sessionkey as the
+  order id. See ``apps/fees/gateways/base.py`` for the one scheme.
+* The ``val_id`` used for validation is stored in ``gateway_payload``
+  at verify/webhook time so reconciliation can re-validate with it later.
+  A sessionkey is never a ``val_id``.
+
+Adapter contract relied on here (gateway slice, ``apps/fees/gateways/``):
+``verify()`` returns ``is_valid``, ``transaction_id``, ``validated_amount``
+(amount the gateway server reports, as a string, when validation succeeded)
+and ``raw_data`` = the gateway server's response, never caller params.
+On amount mismatch the adapters return ``is_valid=False`` with an
+``error_message`` starting "Validated amount does not match"; this module
+also sniffs that message so a real-but-wrong-amount payment is held for
+review instead of being failed — see ``_detect_amount_mismatch``. The
+adapters should ideally return ``validated_amount`` (and a machine-readable
+reason) on invalid results too; until then the message sniffing stands.
+"""
+import logging
+import re
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +78,120 @@ from apps.fees.models import (
 from apps.fees.services.receipt_service import create_or_update_receipt_pdf, get_next_receipt_number
 from apps.institutions.models import Institution
 from apps.students.models import Student
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# P0 helpers: validated-amount handling for complete_online_payment.
+# ---------------------------------------------------------------------------
+
+_AMOUNT_MISMATCH_MESSAGE = "Validated amount does not match"
+_AMOUNT_KEYS = ("amount", "total_amount", "paid_amount", "transaction_amount", "amount_paid")
+_MISMATCH_AMOUNT_RE = re.compile(r"""gateway=['"]([^'"]+)['"]""")
+
+
+def _parse_amount(value: Any) -> Decimal | None:
+    """Parse a gateway amount to Decimal, or None if missing/unparsable.
+
+    An unparsable amount is never treated as a match — it is a review hold.
+    """
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, AttributeError):
+        return None
+
+
+def _extract_validated_amount(ver_result: dict[str, Any]) -> Decimal | None:
+    """Return the gateway-validated amount from a verify() result, or None.
+
+    Preferred source is the adapter's explicit ``validated_amount`` (taken
+    from the gateway server's validation response). Fallback is an amount
+    key inside ``raw_data`` — but only when ``raw_data`` is the gateway
+    server response (the adapter contract); a caller-params echo must never
+    be trusted as a validated amount, so adapters must not put caller
+    params in ``raw_data`` on success.
+    """
+    amount = _parse_amount(ver_result.get("validated_amount"))
+    if amount is not None:
+        return amount
+    raw = ver_result.get("raw_data") or {}
+    if isinstance(raw, dict):
+        for key in _AMOUNT_KEYS:
+            amount = _parse_amount(raw.get(key))
+            if amount is not None:
+                return amount
+    return None
+
+
+def _extract_val_id(
+    verification_params: dict[str, Any], ver_result: dict[str, Any]
+) -> str:
+    """Return the real gateway ``val_id`` for this verification, or "".
+
+    The ``val_id`` comes from the callback params or from the gateway
+    server's validation response. It is NEVER the sessionkey /
+    ``gateway_order_id`` — reconciliation must re-validate with this value.
+    """
+    raw = ver_result.get("raw_data") or {}
+    for source in (verification_params, raw if isinstance(raw, dict) else {}):
+        val_id = source.get("val_id")
+        if val_id:
+            return str(val_id)
+    return ""
+
+
+def _detect_amount_mismatch(ver_result: dict[str, Any]) -> tuple[bool, Decimal | None]:
+    """Detect an adapter-reported amount mismatch on an invalid result.
+
+    The adapters return ``is_valid=False`` with ``raw_data`` = caller params
+    (not the server data) when the server-validated amount differs, so the
+    validated amount is not available as a field. The only signal is the
+    adapter's error message, which starts "Validated amount does not match"
+    and embeds the gateway amount as ``gateway='<amount>'``. Best effort:
+    returns (True, amount-or-None) on a mismatch, (False, None) otherwise.
+    """
+    error_message = str(ver_result.get("error_message") or "")
+    if _AMOUNT_MISMATCH_MESSAGE not in error_message:
+        return False, None
+    amount: Decimal | None = None
+    match = _MISMATCH_AMOUNT_RE.search(error_message)
+    if match:
+        amount = _parse_amount(match.group(1))
+    return True, amount
+
+
+# Keys that identify this payment / session. They are set at initiation
+# from server-side values and must never be overwritten by a callback's
+# (caller-supplied) payload — on the invalid path ``raw_data`` IS the
+# caller params, so a forged tran_id/sessionkey must not rewrite them.
+_PROTECTED_PAYLOAD_KEYS = ("tran_id", "session_id", "gateway_order_id")
+
+
+def _merge_gateway_payload(
+    existing: dict[str, Any] | None,
+    raw_data: Any,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge stored payload + gateway server data + P0 flags.
+
+    Stored keys survive (session info, previously stored ``val_id``);
+    server data wins on conflict; P0 flags win over both. ``None`` extra
+    values are dropped so the payload never gains null noise. The
+    protected identity keys above are always restored from the stored
+    payload, so callback data can never rewrite them.
+    """
+    merged: dict[str, Any] = dict(existing or {})
+    if isinstance(raw_data, dict):
+        merged.update(raw_data)
+    for key in _PROTECTED_PAYLOAD_KEYS:
+        if existing and key in existing:
+            merged[key] = existing[key]
+    if extra:
+        merged.update({k: v for k, v in extra.items() if v is not None})
+    return merged
 
 
 def _allocate_payment_to_invoice(
@@ -144,6 +310,9 @@ def _settle_invoice_counter_payment(
 ) -> tuple[Invoice, Decimal, Decimal]:
     """Lock invoice and record payment settlement, returning allocation and surplus amounts."""
     locked_inv = Invoice.objects.select_for_update().prefetch_related("lines").get(id=invoice.id)
+    # P0 scope note (analysis P1 #20, pinned by test): DRAFT invoices are
+    # NOT blocked here. Blocking DRAFT from payment is a separate, later
+    # fix — do not change this check in the P0 batch.
     if locked_inv.status in [InvoiceStatus.PAID, InvoiceStatus.CANCELLED]:
         raise ValidationError(
             f"Invoice {locked_inv.invoice_number} cannot accept payments (Status: {locked_inv.status})."
@@ -404,8 +573,27 @@ def initiate_online_payment(
             cancel_url=cancel_url,
         )
 
-        payment.gateway_order_id = session_data.get("session_id", "")
-        payment.gateway_payload = session_data.get("raw_response", {})
+        # P0 fix #3: gateway_order_id is the MERCHANT ORDER ID
+        # (str(payment.id) for SSLCommerz/aamarPay; gateway paymentID for
+        # bKash) — see apps/fees/gateways/base.py. The gateway session token
+        # (sessionkey / paymentID) is stored separately in gateway_payload
+        # and must NEVER be stored as gateway_order_id: the old code stored
+        # the sessionkey there, so a genuine callback carrying
+        # tran_id=<payment.id> matched nothing while a forged callback
+        # carrying the sessionkey matched. Fall back to "session_id" only
+        # for adapters that do not return "gateway_order_id" yet.
+        # NOTE: if create_session raises (GatewayError — no mock fallback),
+        # this whole atomic block rolls back, so no orphan INITIATED payment
+        # row is left behind.
+        gateway_order_id = session_data.get("gateway_order_id") or session_data.get(
+            "session_id", ""
+        )
+        stored_payload = dict(session_data.get("raw_response", {}) or {})
+        stored_payload["tran_id"] = str(payment.id)
+        stored_payload["session_id"] = session_data.get("session_id", "")
+        stored_payload["gateway_order_id"] = gateway_order_id
+        payment.gateway_order_id = gateway_order_id
+        payment.gateway_payload = stored_payload
         payment.status = PaymentStatus.PENDING
         payment.save(update_fields=["gateway_order_id", "gateway_payload", "status", "updated_at"])
 
@@ -424,32 +612,179 @@ def complete_online_payment(
     payment: Payment | UUID | str,
     verification_params: dict[str, Any],
 ) -> Payment:
-    """Verify gateway response and finalize online payment atomically."""
+    """Verify gateway response and finalize online payment atomically.
+
+    Amount rule (P0 fix #5): settle ONLY when server validation succeeded
+    AND the gateway-validated amount is present and EXACTLY equals
+    ``payment.amount`` (2dp Decimal comparison). ``>=`` is deliberately
+    NOT used: initiate always charges the full invoice due, so a validated
+    amount larger than the stored amount is not a legitimate overpayment —
+    it is a discrepancy a human must review (wrong invoice, tampered
+    callback, currency confusion). A smaller validated amount is a partial
+    payment, also a human decision. Both stay PENDING, flagged
+    ``amount_mismatch`` + ``needs_manual_review`` in ``gateway_payload``.
+
+    ``completed_at`` is set only here, on successful server verification /
+    webhook, to ``timezone.now()``. ``payment_date`` (initiation time) is
+    never overwritten.
+    """
     target_id = payment.id if isinstance(payment, Payment) else payment
+
+    # Phase 1 — load current state under a short lock, then release it
+    # before calling the gateway. Holding a row lock across a network call
+    # (as the old code did) blocks concurrent verify/webhook/reconcile
+    # attempts on the same payment for the whole HTTP round-trip.
+    with transaction.atomic():
+        payment_obj = Payment.objects.select_for_update().get(id=target_id)
+        if payment_obj.status == PaymentStatus.SUCCESSFUL:
+            return payment_obj
+        stored_amount = payment_obj.amount
+        stored_payload = dict(payment_obj.gateway_payload or {})
+
+    now = timezone.now()
+    adapter = get_gateway_adapter(payment_obj.payment_method)
+    # ``verify()`` must do server-to-server validation; a transport error
+    # is reported by the adapter as is_valid=False (see module docstring).
+    # If a future adapter raises GatewayError on transport failure instead,
+    # it propagates out of here untouched and the payment stays PENDING.
+    ver_result = adapter.verify(payment_obj, verification_params)
+    raw_data = ver_result.get("raw_data") or {}
+    val_id = _extract_val_id(verification_params, ver_result)
+
+    if not ver_result.get("is_valid"):
+        is_mismatch, mismatch_amount = _detect_amount_mismatch(ver_result)
+        if is_mismatch:
+            # Real money moved, wrong amount: never settle, never FAILED.
+            # A human must decide (partial payment? wrong invoice?).
+            logger.warning(
+                "Online payment %s held for review: gateway-validated amount %s "
+                "does not match initiated amount %s.",
+                target_id,
+                mismatch_amount,
+                stored_amount,
+            )
+            extra = {
+                "val_id": val_id,
+                "amount_mismatch": True,
+                "validated_amount": (
+                    str(mismatch_amount) if mismatch_amount is not None else None
+                ),
+                "expected_amount": str(stored_amount),
+                "needs_manual_review": True,
+                "review_reason": "amount_mismatch",
+            }
+            merged = _merge_gateway_payload(stored_payload, raw_data, extra)
+            with transaction.atomic():
+                locked = Payment.objects.select_for_update().get(id=target_id)
+                if locked.status == PaymentStatus.SUCCESSFUL:
+                    return locked
+                locked.gateway_payload = merged
+                locked.save(update_fields=["gateway_payload", "updated_at"])
+            raise ValidationError(
+                "Gateway-validated amount does not match the initiated amount. "
+                "Payment held for manual review and not settled."
+            )
+
+        # Definitive rejection OR unverifiable (gateway down / bad val_id):
+        # the adapter does not distinguish them, so this layer must not
+        # mark FAILED — a transient outage must not permanently fail a
+        # payment the payer actually made. Stay PENDING, record the
+        # failure for audit/reconciliation, and raise. Reconciliation
+        # owns the FAILED transition (see apps/fees/tasks.py).
+        logger.warning(
+            "Online payment %s verification failed (stays PENDING): %s",
+            target_id,
+            ver_result.get("error_message", "verification failed"),
+        )
+        extra = {
+            "val_id": val_id,
+            "verification_failed": True,
+            "verification_error": ver_result.get(
+                "error_message", "Online payment verification failed with gateway."
+            ),
+            "failed_verification_at": now.isoformat(),
+        }
+        merged = _merge_gateway_payload(stored_payload, raw_data, extra)
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(id=target_id)
+            if locked.status == PaymentStatus.SUCCESSFUL:
+                return locked
+            locked.gateway_payload = merged
+            locked.save(update_fields=["gateway_payload", "updated_at"])
+        raise ValidationError(
+            ver_result.get("error_message", "Online payment verification failed with gateway.")
+        )
+
+    # Server validation succeeded — now the amount gate (defence in depth:
+    # the adapters already reject mismatches, but the service layer must
+    # never settle on adapter trust alone).
+    validated_amount = _extract_validated_amount(ver_result)
+    if validated_amount is None or validated_amount != stored_amount:
+        logger.warning(
+            "Online payment %s held for review: no gateway-validated amount "
+            "or mismatch (validated=%s, expected=%s).",
+            target_id,
+            validated_amount,
+            stored_amount,
+        )
+        extra = {
+            "val_id": val_id,
+            "amount_mismatch": validated_amount is not None,
+            "amount_unverified": validated_amount is None,
+            "validated_amount": (
+                str(validated_amount) if validated_amount is not None else None
+            ),
+            "expected_amount": str(stored_amount),
+            "needs_manual_review": True,
+            "review_reason": (
+                "amount_mismatch" if validated_amount is not None else "amount_unverified"
+            ),
+        }
+        merged = _merge_gateway_payload(stored_payload, raw_data, extra)
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(id=target_id)
+            if locked.status == PaymentStatus.SUCCESSFUL:
+                return locked
+            locked.gateway_payload = merged
+            locked.save(update_fields=["gateway_payload", "updated_at"])
+        if validated_amount is None:
+            raise ValidationError(
+                "Gateway verification did not return a server-validated amount. "
+                "Payment held for manual review and not settled."
+            )
+        raise ValidationError(
+            "Gateway-validated amount does not match the initiated amount. "
+            "Payment held for manual review and not settled."
+        )
+
+    # Phase 2 — settle, atomically, re-checking status under the lock so a
+    # concurrent verify/webhook/reconcile can never settle twice.
+    now = timezone.now()
     with transaction.atomic():
         payment_obj = Payment.objects.select_for_update().get(id=target_id)
         if payment_obj.status == PaymentStatus.SUCCESSFUL:
             return payment_obj
 
-        adapter = get_gateway_adapter(payment_obj.payment_method)
-        ver_result = adapter.verify(payment_obj, verification_params)
-
-        if not ver_result.get("is_valid"):
-            payment_obj.status = PaymentStatus.FAILED
-            payment_obj.gateway_payload = ver_result.get("raw_data", {})
-            payment_obj.save(update_fields=["status", "gateway_payload", "updated_at"])
-            raise ValidationError(
-                ver_result.get("error_message", "Online payment verification failed with gateway.")
-            )
-
-        now = timezone.now()
         payment_obj.status = PaymentStatus.SUCCESSFUL
         payment_obj.transaction_id = ver_result.get(
             "transaction_id", f"GW_TXN_{now.strftime('%Y%m%d%H%M%S')}"
         )
-        payment_obj.gateway_payload = ver_result.get("raw_data", {})
+        payment_obj.gateway_payload = _merge_gateway_payload(
+            stored_payload,
+            raw_data,
+            {"val_id": val_id, "validated_amount": str(validated_amount)},
+        )
+        # Gateway-confirmed completion time. payment_date (initiation time)
+        # is deliberately NOT touched.
+        payment_obj.completed_at = now
         payment_obj.save(
-            update_fields=["status", "transaction_id", "gateway_payload", "updated_at"]
+            update_fields=[
+                "status",
+                "transaction_id",
+                "gateway_payload",
+                "completed_at",
+                "updated_at",
+            ]
         )
 
         invoice = payment_obj.invoice
@@ -473,7 +808,9 @@ def complete_online_payment(
 
             _allocate_payment_to_invoice(payment_obj, locked_inv, alloc_amt)
 
-            # Overpayment surplus
+            # Overpayment surplus (only vs the invoice's remaining due —
+            # validated amount == stored amount, so this is a due that
+            # shrank after initiation, e.g. a counter payment in between).
             if payment_obj.amount > alloc_amt:
                 credit_student_advance(
                     student=payment_obj.student,

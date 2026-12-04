@@ -591,6 +591,11 @@ class Payment(TenantOwnedModel, SoftDeleteMixin):
         max_length=100, db_index=True, help_text="Client/caller deduplication key."
     )
     payment_date = models.DateTimeField(default=timezone.now)
+    completed_at = models.DateTimeField(
+        blank=True,
+        null=True,
+        help_text="Gateway-confirmed completion time; set only on successful server verification/webhook.",
+    )
     received_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name="collected_payments"
     )
