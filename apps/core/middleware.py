@@ -63,7 +63,11 @@ def check_admin_security(request: HttpRequest, user: object) -> tuple[str, str] 
     if not isinstance(user, User) or not user.is_authenticated:
         return None
 
-    if user.user_type not in {UserType.SUPERADMIN, UserType.ADMIN}:
+    # Batch C §2.3.2: the 2FA/IP check applies to the same set as
+    # is_super_admin() PLUS the existing user_type check — an
+    # is_superuser whose user_type is not superadmin/admin used to
+    # escape 2FA/IP entirely (design §1.3 case (b)).
+    if user.user_type not in {UserType.SUPERADMIN, UserType.ADMIN} and not user.is_superuser:
         return None
 
     path = request.path or ""

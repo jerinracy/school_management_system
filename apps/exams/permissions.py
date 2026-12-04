@@ -1,51 +1,21 @@
-"""Role-based permissions for exam configurations, schedules, and mark entries."""
+"""Role-based permissions for exam configurations, schedules, and mark entries.
+
+Batch C (2026-12-05) — DRAFT, sandbox only.
+
+The teacher / staff_profile / role-name-contains-"Teacher" fallbacks
+are DELETED. Teachers pass these gates because the seeded teacher role
+holds the real codenames (``exams.view``, ``exams.enter_marks``) — not
+because of who they are. A bare staff_profile (or a role merely named
+"Teacher") grants nothing.
+"""
 
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.views import APIView
 
-from apps.accounts.models import UserType
 from apps.accounts.permissions import HasModulePermission
 
 CanManageExams = HasModulePermission("exams.manage")
 CanLockMarks = HasModulePermission("exams.lock_marks")
-
-
-class CanViewExams(BasePermission):
-    """Allow exam schedule inspection to exam managers, viewers, and teachers."""
-
-    def has_permission(self, request: Request, view: APIView) -> bool:
-        user = request.user
-        if not user or not user.is_authenticated:
-            return False
-        if user.is_superuser:
-            return True
-        if HasModulePermission("exams.view")().has_permission(
-            request, view
-        ) or CanManageExams().has_permission(request, view):
-            return True
-        return bool(
-            getattr(user, "user_type", None) == UserType.TEACHER
-            or hasattr(user, "staff_profile")
-            or user.user_roles.filter(role__name__icontains="Teacher").exists()
-        )
-
-
-class CanEnterMarks(BasePermission):
-    """Allow mark entry to exam controllers, admins, and teachers."""
-
-    def has_permission(self, request: Request, view: APIView) -> bool:
-        user = request.user
-        if not user or not user.is_authenticated:
-            return False
-        if user.is_superuser:
-            return True
-        if HasModulePermission("exams.enter_marks")().has_permission(
-            request, view
-        ) or CanManageExams().has_permission(request, view):
-            return True
-        return bool(
-            getattr(user, "user_type", None) == UserType.TEACHER
-            or hasattr(user, "staff_profile")
-            or user.user_roles.filter(role__name__icontains="Teacher").exists()
-        )
+CanViewExams = HasModulePermission("exams.view")
+CanEnterMarks = HasModulePermission("exams.enter_marks")

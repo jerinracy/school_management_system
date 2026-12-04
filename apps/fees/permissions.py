@@ -1,24 +1,34 @@
 """Permissions for Fee Management, Invoicing, and Waivers.
 
-P0 hardening (Batch A, 2026-12-04 — DRAFT). ``CanCollectPayment`` /
-``CanRefundPayment`` were defined here but never used by any view; the
-payment actions now enforce them (see ``apps/fees/views.py``).
+P0 Batch C (2026-12-05) — DRAFT, sandbox only, builds on Batch A
+(``fix/p0-payment-blockers``).
 
-NOTE (Batch C dependency): ``HasModulePermission`` checks Django
-``has_perm("<module>.<short>")`` and Role codenames. The analysis (P0 #14)
-found those codenames do not match Django's real codenames, so role-based
-checks may fail until Batch C fixes them. Superusers always pass
-(``is_superuser`` bypass in ``HasModulePermission``). If a legitimate
-collector is denied after this batch lands, that is the Batch C codename
-bug, not this file — do not "fix" it by widening these classes to
-``IsAuthenticated``.
+Batch A note (now resolved): ``HasModulePermission`` used to check
+invented short codenames that never existed as ``auth.Permission``
+rows, so role-based checks failed until Batch C. The registry in
+``apps/accounts/permissions.py`` now maps every semantic key to real
+codenames; the aliases below resolve through it.
+
+Changes in Batch C:
+* New ``fees.view_collection`` alias (daily collection / due list,
+  whole school) — teachers do NOT get it (design §3.1, D7).
+* ``CanViewInvoiceDetail`` unifies on ``is_guardian_of_student()``
+  (StudentGuardian row OR guardian_profiles M2M) — a guardian linked
+  only via StudentGuardian used to fail detail view.
+* Decision logging: the custom classes log every decision to the
+  ``permissions.audit`` logger (design §4 Phase 0).
+* ``CanCollectOrPayAsGuardian`` / ``CanRequestRefund`` keep Batch A's
+  "unresolvable target -> let the view answer 400/404" behaviour; the
+  view's scoped lookup is the backstop.
 """
+
 from typing import Any
 
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.views import APIView
 
+from apps.accounts.audit_logging import log_permission_decision
 from apps.accounts.permissions import HasModulePermission
 
 # Lazy imports of Student / Invoice / Payment live inside the methods
@@ -33,6 +43,7 @@ CanGenerateInvoices = HasModulePermission("fees.generate_invoice")
 CanApproveWaiver = HasModulePermission("fees.approve_waiver")
 CanCollectPayment = HasModulePermission("fees.collect_payment")
 CanRefundPayment = HasModulePermission("fees.refund")
+CanViewCollection = HasModulePermission("fees.view_collection")
 
 
 def is_guardian_of_student(user: Any, student: Any) -> bool:
@@ -70,6 +81,30 @@ def is_guardian_of_student(user: Any, student: Any) -> bool:
     except Exception:
         pass
     return False
+
+
+def guardian_ward_ids(user: Any) -> set[Any]:
+    """All student ids the user is guardian of, via BOTH link shapes."""
+    ids: set[Any] = set()
+    if not user or not getattr(user, "is_authenticated", False):
+        return ids
+    try:
+        from apps.guardians.models import StudentGuardian
+
+        ids |= set(
+            StudentGuardian.objects.filter(guardian__user=user).values_list(
+                "student_id", flat=True
+            )
+        )
+    except Exception:
+        pass
+    try:
+        for profile in list(user.guardian_profiles.all()):
+            if hasattr(profile, "students"):
+                ids |= set(profile.students.values_list("id", flat=True))
+    except Exception:
+        pass
+    return ids
 
 
 def _resolve_student_from_data(request: Request) -> Any | None:
@@ -119,12 +154,21 @@ class CanViewFeesOrGuardian(BasePermission):
         if CanViewFees().has_permission(request, view):
             return True
         try:
-            return bool(
+            allowed = bool(
                 hasattr(request.user, "guardian_profiles")
                 and request.user.guardian_profiles.exists()
-            )
+            ) or bool(guardian_ward_ids(request.user))
         except Exception:
-            return False
+            allowed = False
+        log_permission_decision(
+            request=request,
+            view=view,
+            semantic_key="fees.view",
+            resolved_via="guardian" if allowed else "deny",
+            would_allow=allowed,
+            enforced=True,
+        )
+        return allowed
 
 
 class CanCollectOrPayAsGuardian(BasePermission):
@@ -149,14 +193,25 @@ class CanCollectOrPayAsGuardian(BasePermission):
             # Target unresolvable here: let the serializer/view answer
             # 400/404 rather than inventing a 403.
             return True
-        return is_guardian_of_student(request.user, student)
+        allowed = is_guardian_of_student(request.user, student)
+        log_permission_decision(
+            request=request,
+            view=view,
+            semantic_key="fees.collect_payment",
+            resolved_via="guardian" if allowed else "deny",
+            would_allow=allowed,
+            enforced=True,
+            extra={"target_student_id": str(getattr(student, "id", ""))},
+        )
+        return allowed
 
 
 class CanRequestRefund(BasePermission):
     """Staff with ``fees.refund`` OR guardian-of-the-student.
 
     Used by refund creation (the *request*). Approving / rejecting /
-    processing a refund is staff-only (``CanRefundPayment``).
+    processing a refund is staff-only (``CanRefundPayment`` + the
+    Super-Admin-only approve rule in the views).
     """
 
     def has_permission(self, request: Request, view: APIView) -> bool:
@@ -169,11 +224,27 @@ class CanRequestRefund(BasePermission):
         student = _resolve_student_from_data(request)
         if student is None:
             return True
-        return is_guardian_of_student(request.user, student)
+        allowed = is_guardian_of_student(request.user, student)
+        log_permission_decision(
+            request=request,
+            view=view,
+            semantic_key="fees.refund",
+            resolved_via="guardian" if allowed else "deny",
+            would_allow=allowed,
+            enforced=True,
+            extra={"target_student_id": str(getattr(student, "id", ""))},
+        )
+        return allowed
 
 
 class CanViewInvoiceDetail(BasePermission):
-    """Allows staff with `fees.view` or the guardian of the student."""
+    """Allows staff with `fees.view` or the guardian of the student.
+
+    Batch C: the guardian check is unified on is_guardian_of_student()
+    (StudentGuardian row OR guardian_profiles M2M) — previously only
+    the M2M was checked, so a guardian linked only via StudentGuardian
+    failed detail view even though payment actions accepted them.
+    """
 
     def has_object_permission(self, request: Request, view: APIView, obj: Any) -> bool:
         if not request.user or not request.user.is_authenticated:
@@ -186,17 +257,15 @@ class CanViewInvoiceDetail(BasePermission):
         if CanViewFees().has_permission(request, view):
             return True
 
-        # Guardians of student can view
-        guardians = (
-            list(request.user.guardian_profiles.all())
-            if hasattr(request.user, "guardian_profiles")
-            else []
+        # Guardians of the student (either link shape).
+        allowed = is_guardian_of_student(request.user, getattr(obj, "student", None))
+        log_permission_decision(
+            request=request,
+            view=view,
+            semantic_key="fees.view",
+            resolved_via="guardian" if allowed else "deny",
+            would_allow=allowed,
+            enforced=True,
+            extra={"target_student_id": str(getattr(obj, "student_id", "") or "")},
         )
-        for g in guardians:
-            if (
-                hasattr(g, "students")
-                and g.students.filter(id=getattr(obj, "student_id", None)).exists()
-            ):
-                return True
-
-        return False
+        return allowed

@@ -213,6 +213,21 @@ def post_journal_entry(entry: JournalEntry, user: "User | None") -> JournalEntry
     if entry.fiscal_year.is_closed:
         raise ValidationError("Cannot post to a closed fiscal year.")
 
+    # Batch C §3.2: voucher post is a SECOND-PERSON action — the
+    # user who prepared (created) the voucher cannot post it. Applies
+    # to superusers too: another Super Admin must post. Legacy rows
+    # with created_by=None cannot be attributed, so they are logged
+    # and allowed (fail-open only for unattributable legacy data).
+    if (
+        entry.created_by_id is not None
+        and user is not None
+        and entry.created_by_id == user.id
+    ):
+        raise ValidationError(
+            "The user who prepared a voucher cannot post it "
+            "(second-person rule: poster != preparer)."
+        )
+
     with transaction.atomic():
         # Lock entry
         entry = JournalEntry.objects.select_for_update().get(id=entry.id)
@@ -241,7 +256,14 @@ def post_journal_entry(entry: JournalEntry, user: "User | None") -> JournalEntry
 
 
 def void_journal_entry(entry: JournalEntry, user: "User | None", reason: str = "") -> JournalEntry:
-    """Void a posted or draft voucher, reversing all balances if previously posted."""
+    """Void a posted or draft voucher, reversing all balances if previously posted.
+
+    Batch C: a reason is MANDATORY (Super Admin only at the view layer,
+    with reason + reversal). A void without a reason is refused here
+    so direct service callers cannot bypass it either.
+    """
+    if not (reason or "").strip():
+        raise ValidationError("A reason is mandatory to void a voucher.")
     if entry.status == VoucherStatus.VOID:
         return entry
 

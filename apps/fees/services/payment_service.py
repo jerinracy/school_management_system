@@ -419,6 +419,13 @@ def record_counter_payment(
             transaction_id=transaction_id,
             idempotency_key=idem_key or f"CTR-KEY-{student.id}-{now.timestamp()}",
             payment_date=now,
+            # Batch C: counter receipt IS the completion — the server
+            # itself records the successful payment, so completed_at is
+            # set here. Without it the Batch C accountant counter screen
+            # (success = status successful + non-null completed_at, same
+            # rule as Batch B checkout) could never show success for a
+            # settled counter payment.
+            completed_at=now,
             received_by=receiver,
             gateway_payload=gateway_payload,
             notes=notes,

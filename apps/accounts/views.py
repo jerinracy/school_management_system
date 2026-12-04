@@ -18,7 +18,9 @@ from apps.core.mixins import TenantScopedMixin
 from apps.core.utils.phone import normalize_bd_phone, validate_bd_phone
 
 from .models import Role, User, UserRole, UserSession
-from .permissions import HasModulePermission
+from .permissions import HasModulePermission, semantic_permissions_for_user
+from .services.roles import assign_role as assign_role_service
+from .services.roles import remove_role as remove_role_service
 from .serializers import (
     LoginSerializer,
     OTPRequestSerializer,
@@ -274,16 +276,10 @@ class MeView(APIView):
         assert isinstance(user, User)
         serializer = UserSerializer(user)
         data = serializer.data
-        # Add effective permissions list
-        if user.is_superuser:
-            data["permissions"] = ["*"]
-        else:
-            perms = list(
-                Role.objects.filter(assigned_users__user=user)
-                .values_list("permissions__codename", flat=True)
-                .distinct()
-            )
-            data["permissions"] = [p for p in perms if p]
+        # Effective permissions as SEMANTIC keys through the registry
+        # (design §2.3.1): the frontend vocabulary (fees.view, ...) finally
+        # matches something real. Superuser still returns ["*"].
+        data["permissions"] = semantic_permissions_for_user(user)
 
         # Active session enrollment info
         data["is_enrolled_in_active_session"] = True
@@ -391,12 +387,43 @@ class UserManagementViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not role:
             raise ValidationError({"role_id": "Invalid role for this institution."})
 
-        user_role, _ = UserRole.objects.get_or_create(
-            user=user,
-            role=role,
-            branch_id=branch_id,
-        )
+        # Single writer: the assign_role domain service enforces the
+        # all-three spec rule (design §6 / D4).
+        from apps.institutions.models import Branch
+
+        branch = Branch.objects.filter(id=str(branch_id)).first() if branch_id else None
+        try:
+            user_role, _ = assign_role_service(user, role, branch)
+        except DjangoValidationError as exc:
+            raise ValidationError({"role": exc.messages}) from exc
         return Response(UserRoleSerializer(user_role).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        summary="Remove Role from User",
+        request=UserRoleSerializer,
+        responses={204: OpenApiResponse(description="Role removed.")},
+        tags=["User Management"],
+    )
+    @action(detail=True, methods=["post"], url_path="remove-role")
+    def remove_role(self, request: Request, pk: str | None = None) -> Response:
+        user = self.get_object()
+        role_id = request.data.get("role_id")
+        branch_id = request.data.get("branch_id")
+
+        role = Role.objects.filter(id=str(role_id), institution_id=user.institution_id).first()
+        if not role:
+            raise ValidationError({"role_id": "Invalid role for this institution."})
+
+        from apps.institutions.models import Branch
+
+        branch = Branch.objects.filter(id=str(branch_id)).first() if branch_id else None
+        removed = remove_role_service(user, role, branch)
+        if not removed:
+            return Response(
+                {"detail": "User does not hold that role."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @extend_schema_view(
@@ -414,3 +441,10 @@ class RoleViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     serializer_class = RoleSerializer
     permission_classes = [HasModulePermission("accounts.manage_roles")]
     search_fields = ["name", "code"]
+
+    def perform_destroy(self, instance: Role) -> None:
+        # Seeded system roles are protected against deletion (the
+        # is_system help text promises this; nothing enforced it).
+        if instance.is_system:
+            raise ValidationError("System roles are protected against deletion.")
+        super().perform_destroy(instance)

@@ -276,6 +276,12 @@ class JournalEntry(TenantOwnedModel, SoftDeleteMixin):
     attachment = models.FileField(upload_to="accounting/vouchers/", blank=True, null=True)
 
     class Meta(TenantOwnedModel.Meta):
+        permissions = [
+            ("post_voucher", "Can post a voucher"),
+            ("void_voucher", "Can void a voucher"),
+            ("record_expense", "Can record a Make Payment / Expense"),
+            ("approve_expense", "Can approve a Make Payment / Expense"),
+        ]
         verbose_name = "Journal Entry"
         verbose_name_plural = "Journal Entries"
         ordering = ["-date", "-created_at"]
@@ -405,6 +411,9 @@ class CashbookClosing(TenantOwnedModel):
     note = models.TextField(blank=True)
 
     class Meta(TenantOwnedModel.Meta):
+        permissions = [
+            ("close_cashbook", "Can close the cashbook"),
+        ]
         verbose_name = "Cashbook Closing"
         verbose_name_plural = "Cashbook Closings"
         ordering = ["-date"]

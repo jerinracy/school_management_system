@@ -28,9 +28,15 @@ from apps.payroll.models import (
     StaffSalaryOverride,
     StaffSalaryProfile,
 )
+from apps.accounts.money_actions import (
+    record_money_action,
+    validate_money_action_request,
+)
 from apps.payroll.permissions import (
     CanApprovePayroll,
     CanManagePayroll,
+    CanMarkPayrollPaid,
+    CanPostPayrollAccounting,
     CanViewPayroll,
     IsPayrollAdminOrSelf,
 )
@@ -339,10 +345,18 @@ class PayrollRunViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
     ordering_fields = ["year", "month", "total_net_pay", "created_at"]
 
     def get_permissions(self) -> list[BasePermission]:
+        # Batch C §3.2: approve and mark_paid are SEPARATE gates (D6);
+        # post_to_accounting is its own key; lock shares the approve
+        # gate. bank_advice stays payroll.view — teachers no longer
+        # hold it, so they lose the BEFTN export they had by accident.
         if self.action in ("list", "retrieve", "bank_advice"):
             return [IsAuthenticated(), CanViewPayroll()]
         if self.action in ("generate", "apply_bonus", "review"):
             return [IsAuthenticated(), CanManagePayroll()]
+        if self.action == "mark_paid":
+            return [IsAuthenticated(), CanMarkPayrollPaid()]
+        if self.action == "post_to_accounting":
+            return [IsAuthenticated(), CanPostPayrollAccounting()]
         return [IsAuthenticated(), CanApprovePayroll()]
 
     @extend_schema(
@@ -424,10 +438,19 @@ class PayrollRunViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
         payroll_run = self.get_object()
         user = request.user
         assert isinstance(user, User)
+        # Batch C §5.1: mandatory reason + super-admin TOTP, validated
+        # before the service runs; audit row recorded after success.
+        reason = validate_money_action_request(request)
         try:
             run = approve_payroll_run(payroll_run, user)
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
+        record_money_action(
+            request=request, action="approve", module="payroll",
+            target_model="PayrollRun", target_id=payroll_run.id,
+            target_repr=str(payroll_run),
+            reason=reason,
+        )
         return Response(PayrollRunSerializer(run).data, status=status.HTTP_200_OK)
 
     @extend_schema(
@@ -443,6 +466,9 @@ class PayrollRunViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
         serializer.is_valid(raise_exception=True)
         user = request.user
         assert isinstance(user, User)
+        # Batch C §5.1 + D6: reason + TOTP first; the service enforces
+        # approver != executor and records paid_by.
+        reason = validate_money_action_request(request)
         try:
             run = mark_payroll_run_paid(
                 payroll_run=payroll_run,
@@ -451,6 +477,12 @@ class PayrollRunViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
             )
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
+        record_money_action(
+            request=request, action="update", module="payroll",
+            target_model="PayrollRun", target_id=payroll_run.id,
+            target_repr=str(payroll_run),
+            reason=reason,
+        )
         return Response(PayrollRunSerializer(run).data, status=status.HTTP_200_OK)
 
     @extend_schema(

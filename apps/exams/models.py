@@ -479,6 +479,10 @@ class MarkEntry(TenantOwnedModel):
     )
 
     class Meta:
+        permissions = [
+            ("enter_marks", "Can enter marks"),
+            ("lock_marks", "Can lock marks"),
+        ]
         ordering = ["student__student_id"]
         verbose_name = "Mark Entry"
         verbose_name_plural = "Mark Entries"

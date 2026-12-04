@@ -31,6 +31,7 @@ import {
   type ApplyBonusFormData,
 } from "@/features/payroll/schemas/payrollSchemas";
 import { PayslipVoucherModal } from "../components/PayslipVoucherModal";
+import { Can } from "@/features/auth/permissions";
 
 const MONTH_NAMES_EN = [
   "", "January", "February", "March", "April", "May", "June",
@@ -250,7 +251,8 @@ export default function PayrollRunDetailPage() {
 
         {/* Action Controls for Lifecycle */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* BEFTN Bank Advice Export */}
+          {/* BEFTN Bank Advice Export — payroll.view (all); UI hiding only, backend is the gate */}
+          <Can perm="payroll.view">
           <a
             href={payrollApi.getBankAdviceUrl(run.id, "xlsx")}
             download
@@ -262,10 +264,12 @@ export default function PayrollRunDetailPage() {
             <Download className="h-4 w-4" />
             {t("payroll.bankAdviceXlsx", "BEFTN Advice (Excel)")}
           </a>
+          </Can>
 
           {/* DRAFT Actions */}
           {run.status === "draft" && !run.is_locked && (
             <>
+              <Can perm="payroll.manage">
               <Button
                 variant="outline"
                 onClick={() => setIsBonusModalOpen(true)}
@@ -274,6 +278,8 @@ export default function PayrollRunDetailPage() {
                 <Gift className="h-4 w-4" />
                 {t("payroll.festivalBonusBtn", "Festival Bonus")}
               </Button>
+              </Can>
+              <Can perm="payroll.manage">
               <Button
                 onClick={() => { void handleReview(); }}
                 className="gap-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white"
@@ -281,11 +287,13 @@ export default function PayrollRunDetailPage() {
                 <Clock className="h-4 w-4" />
                 {t("payroll.markReviewed", "Mark Reviewed")}
               </Button>
+              </Can>
             </>
           )}
 
           {/* REVIEWED Actions */}
           {run.status === "reviewed" && !run.is_locked && (
+            <Can perm="payroll.approve">
             <Button
               onClick={() => { void handleApprove(); }}
               className="gap-1.5 text-xs bg-indigo-600 hover:bg-indigo-700 text-white"
@@ -293,10 +301,12 @@ export default function PayrollRunDetailPage() {
               <CheckCircle2 className="h-4 w-4" />
               {t("payroll.approveForDisbursement", "Approve Run")}
             </Button>
+            </Can>
           )}
 
           {/* APPROVED Actions */}
           {run.status === "approved" && !run.is_locked && (
+            <Can perm="payroll.mark_paid">
             <Button
               onClick={() => setIsPayModalOpen(true)}
               className="gap-1.5 text-xs bg-emerald-700 hover:bg-emerald-800 text-white"
@@ -304,12 +314,14 @@ export default function PayrollRunDetailPage() {
               <Send className="h-4 w-4" />
               {t("payroll.disburseSalary", "Mark Disbursed / Paid")}
             </Button>
+            </Can>
           )}
 
           {/* PAID Actions */}
           {run.status === "paid" && (
             <>
               {!run.journal_entry && (
+                <Can perm="payroll.post_accounting">
                 <Button
                   variant="outline"
                   onClick={() => setIsPostGlModalOpen(true)}
@@ -318,8 +330,10 @@ export default function PayrollRunDetailPage() {
                   <Building className="h-4 w-4" />
                   {t("payroll.postToGl", "Post to Accounting GL")}
                 </Button>
+                </Can>
               )}
               {!run.is_locked && (
+                <Can perm="payroll.approve">
                 <Button
                   variant="outline"
                   onClick={() => { void handleLock(); }}
@@ -328,6 +342,7 @@ export default function PayrollRunDetailPage() {
                   <Lock className="h-4 w-4" />
                   {t("payroll.lockPeriod", "Lock Period")}
                 </Button>
+                </Can>
               )}
             </>
           )}

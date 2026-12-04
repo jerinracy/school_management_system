@@ -75,11 +75,16 @@ const NAV_ICONS: Record<NavItemConfig["iconName"], ReactNode> = {
 interface AppShellProps {
   children: ReactNode;
   permissions?: string[];
+  /**
+   * Retained for API compatibility / display only. Batch C: `userType` is
+   * never consulted for navigation visibility or any permission decision —
+   * only the server-issued semantic permission keys decide that.
+   */
   userType?: string;
   onLogout?: () => void;
 }
 
-export function AppShell({ children, permissions, userType, onLogout }: AppShellProps) {
+export function AppShell({ children, permissions, onLogout }: AppShellProps) {
   const { t, i18n } = useTranslation();
   const { theme, toggleTheme } = useTheme();
   const location = useLocation();
@@ -118,34 +123,54 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
 
   const user = useAuthStore((s) => s.user);
   const effectivePermissions = permissions !== undefined ? permissions : user?.permissions;
-  const effectiveUserType = userType !== undefined ? userType : user?.user_type;
 
-  const isSuper =
-    effectivePermissions?.includes("*") ||
-    effectiveUserType === "superadmin" ||
-    effectiveUserType === "super_admin" ||
-    effectiveUserType === "admin";
-
+  // Batch C (P0 role-permission fix): navigation visibility uses the
+  // server-issued semantic permission keys only. There is no `user_type`
+  // bypass (admin / superadmin), no `"*"` wildcard, and no pass-through
+  // while the permission list is still loading — `undefined` hides every
+  // gated item until the server-supplied list arrives. Hiding is UI-only;
+  // the backend is the gate.
   const hasPerm = useCallback((requiredPerm?: string) => {
     if (!requiredPerm) return true;
-    if (effectivePermissions === undefined) return true;
-    if (isSuper) return true;
+    if (effectivePermissions === undefined) return false;
     return effectivePermissions.includes(requiredPerm);
-  }, [effectivePermissions, isSuper]);
+  }, [effectivePermissions]);
+
+  const hasAnyPerm = useCallback((requiredPerms?: readonly string[]) => {
+    if (!requiredPerms || requiredPerms.length === 0) return true;
+    if (effectivePermissions === undefined) return false;
+    return requiredPerms.some((perm) => effectivePermissions.includes(perm));
+  }, [effectivePermissions]);
 
   const visibleNavItems = useMemo(
     () =>
       SIDEBAR_NAV_ITEMS.map((item) => {
-        if (!hasPerm(item.permission)) {
+        const filteredChildren = item.children?.filter(
+          (child) => hasPerm(child.permission) && hasAnyPerm(child.permissionsAny),
+        );
+        if (item.children) {
+          // A section is shown when at least one child is visible, so a
+          // user holding only a child's key (e.g. `library.view` under
+          // Operations, or `institutions.view` for Sessions under
+          // Academics) still reaches it. The parent link points at the
+          // first visible child, so it never lands on a route that 403s.
+          if (!filteredChildren || filteredChildren.length === 0) {
+            return null;
+          }
+          const parentTarget =
+            filteredChildren.find((child) => child.to === item.to) ?? filteredChildren[0];
+          return {
+            ...item,
+            to: parentTarget.to,
+            children: filteredChildren,
+          };
+        }
+        if (!hasPerm(item.permission) || !hasAnyPerm(item.permissionsAny)) {
           return null;
         }
-        const filteredChildren = item.children?.filter((child) => hasPerm(child.permission));
-        return {
-          ...item,
-          children: filteredChildren,
-        };
+        return item;
       }).filter(Boolean) as NavItemConfig[],
-    [hasPerm],
+    [hasPerm, hasAnyPerm],
   );
 
   // Auto-expand the active section based on current location
@@ -162,6 +187,14 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
       }
     });
   }, [location.pathname, visibleNavItems]);
+
+  const navLabel = useCallback(
+    (item: { labelKey: string; labelFallback?: string }) =>
+      item.labelFallback
+        ? t(item.labelKey, { defaultValue: item.labelFallback })
+        : t(item.labelKey),
+    [t],
+  );
 
   const toggleSection = (id: string) => {
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -188,7 +221,7 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
             to={item.to}
             end={item.end}
             onClick={onNavigate}
-            title={t(item.labelKey)}
+            title={navLabel(item)}
             className={({ isActive }) =>
               cn(
                 "flex items-center justify-center rounded-md p-2 text-xs font-medium transition-colors",
@@ -220,7 +253,7 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
             }
           >
             {NAV_ICONS[item.iconName]}
-            <span className="truncate">{t(item.labelKey)}</span>
+            <span className="truncate">{navLabel(item)}</span>
           </NavLink>
         );
       }
@@ -245,7 +278,7 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
               className="flex flex-1 items-center gap-2.5 min-w-0"
             >
               {NAV_ICONS[item.iconName]}
-              <span className="truncate">{t(item.labelKey)}</span>
+              <span className="truncate">{navLabel(item)}</span>
             </NavLink>
             <button
               type="button"
@@ -254,7 +287,7 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
                 e.stopPropagation();
                 toggleSection(item.id);
               }}
-              aria-label={isOpen ? `Collapse ${t(item.labelKey)}` : `Expand ${t(item.labelKey)}`}
+              aria-label={isOpen ? `Collapse ${navLabel(item)}` : `Expand ${navLabel(item)}`}
               className="ml-1 p-0.5 rounded text-ink-subtle hover:text-ink hover:bg-surface transition-colors"
             >
               <ChevronDown
@@ -283,7 +316,7 @@ export function AppShell({ children, permissions, userType, onLogout }: AppShell
                     )
                   }
                 >
-                  {t(child.labelKey)}
+                  {navLabel(child)}
                 </NavLink>
               ))}
             </div>

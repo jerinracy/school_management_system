@@ -28,6 +28,7 @@ import {
   generatePayrollRunSchema,
   type GeneratePayrollRunFormData,
 } from "@/features/payroll/schemas/payrollSchemas";
+import { Can } from "@/features/auth/permissions";
 
 const MONTH_NAMES_EN = [
   "", "January", "February", "March", "April", "May", "June",
@@ -166,6 +167,7 @@ export default function PayrollRunsListPage() {
           </p>
         </div>
 
+        <Can perm="payroll.manage">
         <Button
           onClick={() => setIsGenerateModalOpen(true)}
           className="gap-1.5 bg-emerald-700 hover:bg-emerald-800 text-white"
@@ -173,6 +175,7 @@ export default function PayrollRunsListPage() {
           <Plus className="h-4 w-4" />
           {t("payroll.generateRunBtn", "Generate Monthly Payroll")}
         </Button>
+        </Can>
       </div>
 
       {/* Notifications */}

@@ -133,6 +133,22 @@ class RoleSerializer(serializers.ModelSerializer):
 class UserRoleSerializer(serializers.ModelSerializer):
     """Serializer for UserRole assignments."""
 
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        # Enforce the all-three spec rule at the serializer layer too
+        # (design §6): a triple rejected via API, serializer, provisioning
+        # and admin alike. Existing assignments are grandfathered — this
+        # only blocks NEW assignments that would create a triple.
+        from .services.roles import validate_role_assignment
+
+        user = attrs.get("user") or getattr(self.instance, "user", None)
+        role = attrs.get("role") or getattr(self.instance, "role", None)
+        if user is not None and role is not None:
+            try:
+                validate_role_assignment(user, role.code)
+            except Exception as exc:
+                raise serializers.ValidationError({"role": str(exc)}) from exc
+        return super().validate(attrs)
+
     role_name = serializers.CharField(source="role.name", read_only=True)
     role_code = serializers.CharField(source="role.code", read_only=True)
     branch_code = serializers.CharField(source="branch.code", read_only=True)
@@ -213,22 +229,56 @@ class UserCreateSerializer(serializers.ModelSerializer):
             return normalize_bd_phone(value)
         return value
 
+    # is_staff by user_type (design §2.5): the five newly-mapped
+    # leadership / finance types are staff for Django-admin purposes.
+    # This is a Django-admin convenience flag, NOT a permission.
+    IS_STAFF_BY_USER_TYPE: dict[str, bool] = {
+        "superadmin": True,
+        "admin": True,
+        "head_teacher": True,
+        "assistant_head": True,
+        "accountant": True,
+        "clerk": True,
+        "librarian": True,
+        "teacher": False,
+        "staff": False,
+        "student": False,
+        "guardian": False,
+        "driver": False,
+        "security": False,
+    }
+
     def create(self, validated_data: dict[str, Any]) -> User:
+        from .services.roles import assign_role as assign_role_service
+        from .services.seed_roles import ensure_system_role_permissions
+
         branch = validated_data.pop("branch", None)
         if branch and getattr(branch, "institution", None):
             validated_data["institution"] = branch.institution
+
+        # Flags are derived from user_type in the same write as the user
+        # (design §2.3.2): is_superuser iff superadmin — a
+        # user_type=superadmin who is not is_superuser used to be
+        # "policed as an admin, empowered as nobody".
+        user_type = validated_data.get("user_type", "staff")
+        validated_data["is_superuser"] = user_type == "superadmin"
+        validated_data["is_staff"] = self.IS_STAFF_BY_USER_TYPE.get(user_type, False)
 
         password = validated_data.pop("password", None)
         user = User.objects.create_user(password=password, **validated_data)
 
         if branch:
             role_code = user.user_type if user.user_type else "staff"
-            role, _ = Role.objects.get_or_create(
+            role, created = Role.objects.get_or_create(
                 institution=user.institution,
                 code=role_code,
-                defaults={"name": role_code.capitalize()},
+                defaults={"name": role_code.capitalize(), "is_system": True},
             )
-            UserRole.objects.get_or_create(user=user, role=role, defaults={"branch": branch})
+            if created:
+                # A freshly created system role gets its intended
+                # permission set immediately (self-healing seed).
+                ensure_system_role_permissions(role)
+            assign_role_service(user, role, branch)
 
         return user
 

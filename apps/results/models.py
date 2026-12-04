@@ -434,6 +434,10 @@ class ExamResult(TenantOwnedModel, SoftDeleteMixin):
     )
 
     class Meta:
+        permissions = [
+            ("calculate_results", "Can calculate results"),
+            ("publish_results", "Can publish results"),
+        ]
         ordering = ["class_position", "section_position", "-final_gpa", "-total_marks"]
         verbose_name = "Exam Result"
         verbose_name_plural = "Exam Results"

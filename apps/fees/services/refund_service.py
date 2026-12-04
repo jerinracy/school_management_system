@@ -55,9 +55,16 @@ def request_refund(
 
 
 def approve_refund(refund: Refund, approved_by: User) -> Refund:
-    """Approve a pending refund request."""
+    """Approve a pending refund request.
+
+    Batch C SoD (design §2.4): the requester may never approve their
+    own refund. Approve is additionally Super-Admin-only at the view
+    layer (D5); this service check holds even if the view gate changes.
+    """
     if refund.status != RefundStatus.PENDING:
         raise ValidationError("Only pending refund requests can be approved.")
+    if refund.requested_by_id is not None and refund.requested_by_id == approved_by.id:
+        raise ValidationError("The user who requested a refund cannot approve it.")
 
     refund.status = RefundStatus.APPROVED
     refund.approved_by = approved_by
@@ -66,9 +73,15 @@ def approve_refund(refund: Refund, approved_by: User) -> Refund:
 
 
 def reject_refund(refund: Refund, rejected_by: User, rejection_reason: str) -> Refund:
-    """Reject a pending refund request."""
+    """Reject a pending refund request.
+
+    Batch C SoD: the requester may not reject their own request either
+    (a self-rejection is still a self-decision on one's own money).
+    """
     if refund.status != RefundStatus.PENDING:
         raise ValidationError("Only pending refund requests can be rejected.")
+    if refund.requested_by_id is not None and refund.requested_by_id == rejected_by.id:
+        raise ValidationError("The user who requested a refund cannot reject it.")
 
     refund.status = RefundStatus.REJECTED
     refund.rejection_reason = rejection_reason
@@ -83,6 +96,14 @@ def process_refund(refund: Refund, processed_by: User) -> Refund:
     refund = Refund.objects.select_for_update().get(id=refund.id)
     if refund.status != RefundStatus.APPROVED:
         raise ValidationError("Only approved refunds can be processed.")
+
+    # Batch C SoD (design §2.4): requester != approver != processor —
+    # three different users where possible. The processor is recorded
+    # on Refund.processed_by (new Batch C field).
+    if refund.requested_by_id is not None and refund.requested_by_id == processed_by.id:
+        raise ValidationError("The user who requested a refund cannot process it.")
+    if refund.approved_by_id is not None and refund.approved_by_id == processed_by.id:
+        raise ValidationError("The user who approved a refund cannot process it.")
 
     payment = Payment.objects.select_for_update().get(id=refund.payment_id)
     now = timezone.now()
@@ -141,7 +162,8 @@ def process_refund(refund: Refund, processed_by: User) -> Refund:
     # 3. Mark refund processed
     refund.status = RefundStatus.PROCESSED
     refund.processed_at = now
-    refund.save(update_fields=["status", "processed_at", "updated_at"])
+    refund.processed_by = processed_by
+    refund.save(update_fields=["status", "processed_at", "processed_by", "updated_at"])
 
     # 4. If payment is fully refunded, update payment status
     total_processed = payment.refunds.filter(status=RefundStatus.PROCESSED).aggregate(

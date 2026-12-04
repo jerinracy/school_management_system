@@ -1,6 +1,23 @@
-"""Custom permissions for communications module."""
+"""Custom permissions for communications module.
+
+Batch C (2026-12-05) — DRAFT, sandbox only.
+
+Fixed: the old classes read ``user.user_types`` (plural) — User only
+has the singular ``user_type``, so the set-intersection was always
+empty and non-superusers were always denied — and checked values
+(``institution_admin``, ``principal``, ``headmaster``) that are not
+UserType values at all. The new classes check the singular
+``user_type`` with REAL role values, plus the registry
+(``communications.manage``) so a Role grant works too.
+"""
 
 from rest_framework.permissions import SAFE_METHODS, BasePermission
+
+from apps.accounts.permissions import user_has_semantic_permission
+
+# user_type values that administer communications (real UserType values).
+COMMUNICATIONS_ADMINS = {"superadmin", "admin", "head_teacher", "assistant_head"}
+NOTICE_WRITERS = COMMUNICATIONS_ADMINS | {"teacher"}
 
 
 class IsCommunicationsAdmin(BasePermission):
@@ -12,8 +29,9 @@ class IsCommunicationsAdmin(BasePermission):
             return False
         if getattr(user, "is_superuser", False):
             return True
-        user_types = getattr(user, "user_types", []) or []
-        return bool({"institution_admin", "principal", "headmaster"} & set(user_types))
+        if getattr(user, "user_type", None) in COMMUNICATIONS_ADMINS:
+            return True
+        return user_has_semantic_permission(user, "communications.manage")
 
 
 class IsNoticeAdminOrReadOnly(BasePermission):
@@ -27,10 +45,9 @@ class IsNoticeAdminOrReadOnly(BasePermission):
             return True
         if getattr(user, "is_superuser", False):
             return True
-        user_types = getattr(user, "user_types", []) or []
-        return bool(
-            {"institution_admin", "principal", "headmaster", "teacher", "staff"} & set(user_types)
-        )
+        if getattr(user, "user_type", None) in NOTICE_WRITERS:
+            return True
+        return user_has_semantic_permission(user, "communications.manage")
 
 
 class IsThreadParticipant(BasePermission):
@@ -40,8 +57,13 @@ class IsThreadParticipant(BasePermission):
         user = getattr(request, "user", None)
         if not user or not user.is_authenticated:
             return False
-        if getattr(user, "is_superuser", False) or "institution_admin" in (
-            getattr(user, "user_types", []) or []
+        # Batch C: singular user_type with real values (was user_types
+        # plural + "institution_admin", which never matched anything).
+        if getattr(user, "is_superuser", False) or getattr(user, "user_type", None) in (
+            "superadmin",
+            "admin",
+            "head_teacher",
+            "assistant_head",
         ):
             return True
 

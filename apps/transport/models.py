@@ -402,6 +402,9 @@ class TripLog(TenantOwnedModel):
     notes = models.TextField(blank=True, default="")
 
     class Meta:
+        permissions = [
+            ("drive_trip", "Can operate trips as driver"),
+        ]
         ordering = ["-trip_date", "-started_at", "-created_at"]
         indexes = [
             models.Index(fields=["institution", "status", "trip_date"]),

@@ -371,6 +371,13 @@ LOGGING = {
             "level": "DEBUG" if DEBUG else "INFO",
             "propagate": False,
         },
+        # Batch C Phase 0: structured permission-decision log. One
+        # record per allow/deny (see apps/accounts/audit_logging.py).
+        "permissions.audit": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
     },
 }
 
@@ -379,6 +386,13 @@ TRANSPORT_LOCATION_RETENTION_DAYS = env.int("TRANSPORT_LOCATION_RETENTION_DAYS",
 
 # Security Hardening, Encryption & Backup Settings
 ENFORCE_ADMIN_2FA = env.bool("ENFORCE_ADMIN_2FA", default=False)
+
+# Batch C §5.2 audit mode. Default True (enforce). When False, the new
+# Batch C permission classes LOG would_allow=False and return True
+# (fail-open, logged) — staging mirror with replayed traffic ONLY, for
+# a fixed 2-week window. NEVER False in prod: it would reopen the
+# forged-payment hole Batch A closed.
+PERMISSIONS_ENFORCE = env.bool("PERMISSIONS_ENFORCE", default=True)
 ADMIN_ALLOWED_IPS = env.list("ADMIN_ALLOWED_IPS", default=[])
 FIELD_ENCRYPTION_KEYS = env.list("FIELD_ENCRYPTION_KEYS", default=[])
 REQUIRE_EXPLICIT_ENCRYPTION_KEYS = env.bool("REQUIRE_EXPLICIT_ENCRYPTION_KEYS", default=False)

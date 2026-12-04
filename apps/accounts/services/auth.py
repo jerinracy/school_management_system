@@ -155,19 +155,20 @@ def issue_tokens_for_user(
     refresh["user_type"] = user.user_type
     refresh["institution_id"] = str(user.institution_id) if user.institution_id else None
 
-    # Role codes & permissions
+    # Role codes & permissions. Permissions are issued as SEMANTIC
+    # keys through the registry (design §2.3.1) so the frontend / app
+    # vocabulary (fees.view, ...) matches something real; raw Django
+    # codenames (view_payment, ...) never matched a frontend check.
+    from apps.accounts.permissions import semantic_permissions_for_user
+
     role_codes = list(user.user_roles.values_list("role__code", flat=True))
-    if user.is_superuser:
-        perms = ["*"]
-        if "SuperAdmin" not in role_codes:
-            role_codes.append("SuperAdmin")
-    else:
-        perms = list(
-            Role.objects.filter(assigned_users__user=user)
-            .values_list("permissions__codename", flat=True)
-            .distinct()
-        )
-        perms = [p for p in perms if p]
+    # One helper for MeView and JWT alike: a superuser gets every semantic
+    # key plus "*" (see semantic_permissions_for_user); never ["*"] alone,
+    # or the web UI — which grants only on semantic keys — would deny a
+    # superuser every perm-gated page.
+    perms = semantic_permissions_for_user(user)
+    if user.is_superuser and "SuperAdmin" not in role_codes:
+        role_codes.append("SuperAdmin")
 
     refresh["roles"] = role_codes
 

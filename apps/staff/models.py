@@ -10,9 +10,18 @@ from apps.core.models import SoftDeleteMixin, TenantOwnedModel
 
 
 class StaffType(models.TextChoices):
+    # HR-only classification (design §2.5): StaffType NEVER grants a
+    # permission. The five values below were missing, so a Head Teacher
+    # / Accountant / Librarian / Clerk staff record had to be filed as
+    # teacher / admin / support / other. D2: extend, HR-only.
     SUPERADMIN = "superadmin", "Super Admin (সুপার অ্যাডমিন)"
     TEACHER = "teacher", "Teacher (শিক্ষক)"
     ADMIN = "admin", "Administrative Staff (প্রশাসনিক কর্মকর্তা)"
+    HEAD_TEACHER = "head_teacher", "Head Teacher"
+    ASSISTANT_HEAD = "assistant_head", "Assistant Head Teacher"
+    ACCOUNTANT = "accountant", "Accountant"
+    LIBRARIAN = "librarian", "Librarian"
+    CLERK = "clerk", "Clerk"
     SUPPORT = "support", "Support Staff (সহায়ক কর্মচারী)"
     DRIVER = "driver", "Driver (চালক)"
     SECURITY = "security", "Security (নিরাপত্তা কর্মী)"
@@ -406,6 +415,10 @@ class LeaveRequest(TenantOwnedModel, SoftDeleteMixin):
     decided_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
+        permissions = [
+            ("apply_leave", "Can apply for leave"),
+            ("approve_leave", "Can approve leave requests"),
+        ]
         ordering = ["-start_date", "-created_at"]
 
     def __str__(self) -> str:

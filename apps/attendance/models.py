@@ -421,6 +421,9 @@ class PeriodAttendance(TenantOwnedModel, SoftDeleteMixin):
     remarks = models.CharField(max_length=255, blank=True)
 
     class Meta:
+        permissions = [
+            ("take_period_attendance", "Can take period attendance"),
+        ]
         verbose_name = "Period Attendance"
         verbose_name_plural = "Period Attendances"
         ordering = ["-date", "section"]
@@ -478,6 +481,9 @@ class AttendanceCorrection(TenantOwnedModel):
     rejection_reason = models.TextField(blank=True)
 
     class Meta:
+        permissions = [
+            ("approve_attendance_correction", "Can approve attendance corrections"),
+        ]
         ordering = ["-created_at"]
 
     def __str__(self) -> str:

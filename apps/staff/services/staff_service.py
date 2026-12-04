@@ -4,7 +4,6 @@ import logging
 import secrets
 from typing import Any
 
-from django.contrib.auth.models import Permission
 from django.db import transaction
 from django.utils import timezone
 
@@ -99,15 +98,36 @@ def create_staff(
     return staff
 
 
+# THE only place that maps Staff -> User (design §2.5). HR
+# classification only — the Role's *permissions* come from the seeded
+# system-role sets, never from this table. is_staff=True for the five
+# leadership/finance types fixes the old IsAccountantOrAdmin gap; the
+# new registry gates must not depend on is_staff (they do not).
+STAFF_TYPE_TO_USER: dict[str, tuple[str, bool, bool, str, str]] = {
+    StaffType.SUPERADMIN: (UserType.SUPERADMIN, True, True, "superadmin", "Super Admin"),
+    StaffType.ADMIN: (UserType.ADMIN, False, True, "admin", "Institution Admin"),
+    StaffType.TEACHER: (UserType.TEACHER, False, False, "teacher", "Teacher"),
+    StaffType.HEAD_TEACHER: (
+        UserType.HEAD_TEACHER, False, True, "head_teacher", "Head Teacher",
+    ),
+    StaffType.ASSISTANT_HEAD: (
+        UserType.ASSISTANT_HEAD, False, True, "assistant_head", "Assistant Head Teacher",
+    ),
+    StaffType.ACCOUNTANT: (
+        UserType.ACCOUNTANT, False, True, "accountant", "Accountant",
+    ),
+    StaffType.CLERK: (UserType.CLERK, False, True, "clerk", "Clerk"),
+    StaffType.LIBRARIAN: (
+        UserType.LIBRARIAN, False, True, "librarian", "Librarian",
+    ),
+}
+
+
 def _resolve_staff_role_and_user_type(staff_type: str) -> tuple[str, bool, bool, str, str]:
     """Helper to map staff_type to UserType and Role definitions."""
-    if staff_type == StaffType.SUPERADMIN:
-        return UserType.SUPERADMIN, True, True, "superadmin", "Super Admin"
-    if staff_type == StaffType.ADMIN:
-        return UserType.ADMIN, False, True, "admin", "Institution Admin"
-    if staff_type == StaffType.TEACHER:
-        return UserType.TEACHER, False, False, "teacher", "Teacher"
-    return UserType.STAFF, False, False, "staff", "Staff"
+    return STAFF_TYPE_TO_USER.get(
+        staff_type, (UserType.STAFF, False, False, "staff", "Staff")
+    )
 
 
 def create_portal_user_for_staff(
@@ -138,6 +158,14 @@ def create_portal_user_for_staff(
             user.set_password(final_password)
             user.must_change_password = False
             user.institution = staff.institution
+            # Batch C §1.2/§2.3.2: UPDATE an already-linked user instead
+            # of only creating. Staff and User used to drift (a teacher
+            # promoted to admin kept user_type=teacher and the old
+            # flags). user_type / is_superuser / is_staff are set from
+            # the same mapping as for a new user, in this transaction.
+            user.user_type = user_type
+            user.is_superuser = is_su
+            user.is_staff = is_st
             user.save()
         else:
             user, _ = User.objects.get_or_create(
@@ -168,20 +196,23 @@ def create_portal_user_for_staff(
             staff.user = user
             staff.save(update_fields=["user"])
 
-        role, _ = Role.objects.get_or_create(
+        from apps.accounts.services.roles import assign_role as assign_role_service
+        from apps.accounts.services.seed_roles import ensure_system_role_permissions
+
+        role, created = Role.objects.get_or_create(
             institution=staff.institution,
             code=role_code,
-            defaults={"name": role_name},
+            defaults={"name": role_name, "is_system": True},
         )
-        for codename in ["view_student", "view_subject", "view_routineslot"]:
-            perm = Permission.objects.filter(codename=codename).first()
-            if perm:
-                role.permissions.add(perm)
-
-        UserRole.objects.get_or_create(
-            user=user,
-            role=role,
-            defaults={"branch": getattr(staff, "branch", None)},
+        if created:
+            # Fresh system role: apply its intended permission set now.
+            ensure_system_role_permissions(role)
+        # Single writer (design §6): enforces the all-three spec rule.
+        # The old blanket grant of view_student / view_subject /
+        # view_routineslot to EVERY staff role regardless of type is
+        # deleted — it was inert before Batch C and would be wrong now.
+        assign_role_service(
+            user, role, branch=getattr(staff, "branch", None)
         )
 
     # Deliver SMS

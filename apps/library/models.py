@@ -307,6 +307,9 @@ class BookIssue(TenantOwnedModel):
     remarks = models.TextField(blank=True, default="")
 
     class Meta:
+        permissions = [
+            ("issue_book", "Can issue books"),
+        ]
         ordering = ["-issue_date", "-created_at"]
         indexes = [
             models.Index(fields=["institution", "status", "due_date"]),

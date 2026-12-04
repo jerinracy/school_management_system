@@ -4,6 +4,7 @@ import uuid
 from typing import ClassVar
 
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 
@@ -79,6 +80,9 @@ class User(AbstractBaseUser, PermissionsMixin):
     REQUIRED_FIELDS: ClassVar[list[str]] = []
 
     class Meta:
+        permissions = [
+            ("manage_users", "Can manage users"),
+        ]
         ordering = ["-date_joined"]
         verbose_name = "User"
         verbose_name_plural = "Users"
@@ -121,6 +125,9 @@ class Role(BaseModel):
     )
 
     class Meta:
+        permissions = [
+            ("manage_roles", "Can manage roles"),
+        ]
         ordering = ["name"]
         verbose_name = "Role"
         verbose_name_plural = "Roles"
@@ -157,6 +164,43 @@ class UserRole(BaseModel):
                 name="unique_user_role_branch",
             )
         ]
+
+    def effective_role_set(self) -> set[str]:
+        """{user_type} ∪ {assigned Role codes} ∪ {this row's Role code}.
+
+        "Teacher" / "superadmin" / "admin" mean the exact Role ``code``
+        (never name-contains). Existing rows of this user other than
+        ``self`` are included, so re-saving a grandfathered triple row
+        is also rejected ("block on next save", design §6 / D4).
+        """
+        roles: set[str] = set()
+        if self.user_id and getattr(self.user, "user_type", None):
+            roles.add(str(self.user.user_type))
+        if self.user_id:
+            roles.update(
+                UserRole.objects.filter(user_id=self.user_id)
+                .exclude(pk=self.pk)
+                .values_list("role__code", flat=True)
+            )
+        if self.role_id and getattr(self.role, "code", None):
+            roles.add(str(self.role.code))
+        return roles
+
+    def clean(self) -> None:
+        super().clean()
+        forbidden = {"superadmin", "admin", "teacher"}
+        if forbidden <= self.effective_role_set():
+            raise ValidationError(
+                "A user may hold Super Admin + Teacher, or Admin + Teacher, "
+                "but not all three of Super Admin, Admin and Teacher at once. "
+                f"Effective roles would be: {sorted(self.effective_role_set())}."
+            )
+
+    def save(self, *args, **kwargs) -> None:
+        # Enforce the spec rule on every write path, not just the
+        # assign_role service (admin, shell, future writers).
+        self.full_clean()
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         branch_name = f" [{self.branch.code}]" if self.branch else ""

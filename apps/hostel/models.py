@@ -82,6 +82,9 @@ class Hostel(TenantOwnedModel, SoftDeleteMixin):
     is_active = models.BooleanField(default=True, db_index=True)
 
     class Meta:
+        permissions = [
+            ("warden_hostel", "Can act as hostel warden"),
+        ]
         ordering = ["code", "name"]
         constraints = [
             models.UniqueConstraint(

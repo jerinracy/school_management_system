@@ -445,10 +445,23 @@ class PayrollRun(TenantOwnedModel, SoftDeleteMixin):
         related_name="approved_payroll_runs",
     )
     approved_at = models.DateTimeField(null=True, blank=True)
+    paid_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="paid_payroll_runs",
+        help_text="User who executed mark_paid. Must differ from approved_by (Batch C D6).",
+    )
     paid_at = models.DateTimeField(null=True, blank=True)
     notes = models.TextField(blank=True)
 
     class Meta(TenantOwnedModel.Meta):
+        permissions = [
+            ("approve_payroll", "Can approve a payroll run for disbursement"),
+            ("mark_payroll_paid", "Can execute mark_paid after approval"),
+            ("post_payroll_accounting", "Can post a payroll run to accounting"),
+        ]
         verbose_name = "Payroll Run"
         verbose_name_plural = "Payroll Runs"
         ordering = ["-year", "-month"]

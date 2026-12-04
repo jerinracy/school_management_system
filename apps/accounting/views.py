@@ -24,8 +24,16 @@ from apps.accounting.models import (
     FiscalYear,
     JournalEntry,
 )
+from apps.accounts.money_actions import (
+    record_money_action,
+    validate_money_action_request,
+)
 from apps.accounting.permissions import (
-    IsAccountantOrAdmin,
+    CanCloseCashbook,
+    CanManageAccounting,
+    CanPostVouchers,
+    CanViewAccounting,
+    CanVoidVouchers,
 )
 from apps.accounting.serializers import (
     AccountSerializer,
@@ -64,11 +72,18 @@ class FiscalYearViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     queryset = FiscalYear.objects.all().order_by("-start_date")
     serializer_class = FiscalYearSerializer
-    permission_classes = [IsAuthenticated, IsAccountantOrAdmin]
+    # Batch C: per-action gates (was a single IsAccountantOrAdmin for
+    # everything, which admitted any is_staff user). Reads need
+    # accounting.view; writes need accounting.manage.
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ["is_current", "is_closed"]
     search_fields = ["name"]
     ordering_fields = ["start_date", "end_date", "created_at"]
+
+    def get_permissions(self) -> list[Any]:
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated(), CanViewAccounting()]
+        return [IsAuthenticated(), CanManageAccounting()]
 
     @extend_schema(summary="Set fiscal year as current active", tags=["Accounting - Fiscal Years"])
     @action(detail=True, methods=["post"])
@@ -100,11 +115,16 @@ class AccountViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     queryset = Account.objects.select_related("parent").all().order_by("account_code")
     serializer_class = AccountSerializer
-    permission_classes = [IsAuthenticated, IsAccountantOrAdmin]
+    # Batch C: per-action gates (see FiscalYearViewSet).
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ["account_type", "subtype", "is_group", "is_system"]
     search_fields = ["account_code", "name_en", "name_bn"]
     ordering_fields = ["account_code", "name_en", "current_balance"]
+
+    def get_permissions(self) -> list[Any]:
+        if self.action in ("list", "retrieve", "tree"):
+            return [IsAuthenticated(), CanViewAccounting()]
+        return [IsAuthenticated(), CanManageAccounting()]
 
     @extend_schema(
         summary="Seed standard Bangladeshi school COA", tags=["Accounting - Chart of Accounts"]
@@ -184,11 +204,23 @@ class JournalEntryViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         .order_by("-date", "-created_at")
     )
     serializer_class = JournalEntrySerializer
-    permission_classes = [IsAuthenticated, IsAccountantOrAdmin]
+    # Batch C: per-action gates. Prepare (create/update/destroy) needs
+    # accounting.manage; post needs accounting.post_voucher (second
+    # person — enforced in the service); void needs
+    # accounting.void_voucher (Super Admin only, with reason + reversal).
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ["voucher_type", "status", "fiscal_year", "date"]
     search_fields = ["voucher_no", "narration", "cheque_no", "payment_reference"]
     ordering_fields = ["date", "voucher_no", "total_debit", "created_at"]
+
+    def get_permissions(self) -> list[Any]:
+        if self.action in ("list", "retrieve", "pdf"):
+            return [IsAuthenticated(), CanViewAccounting()]
+        if self.action == "post":
+            return [IsAuthenticated(), CanPostVouchers()]
+        if self.action == "void":
+            return [IsAuthenticated(), CanVoidVouchers()]
+        return [IsAuthenticated(), CanManageAccounting()]
 
     @extend_schema(
         summary="Post journal entry to general ledger", tags=["Accounting - Journal Entries"]
@@ -197,16 +229,35 @@ class JournalEntryViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     def post(self, request: Request, pk: Any = None) -> Response:
         entry = self.get_object()
         user = request.user if request.user and request.user.is_authenticated else None
+        # Batch C §5.1: mandatory reason + super-admin TOTP before
+        # posting; audit row after success. Poster != preparer is
+        # enforced in post_journal_entry.
+        reason = validate_money_action_request(request)
         posted_entry = post_journal_entry(entry, user=user)
+        record_money_action(
+            request=request, action="update", module="accounting",
+            target_model="JournalEntry", target_id=entry.id,
+            target_repr=str(getattr(entry, "voucher_no", "") or ""),
+            reason=reason,
+        )
         return Response(JournalEntrySerializer(posted_entry).data)
 
     @extend_schema(summary="Void journal entry", tags=["Accounting - Journal Entries"])
     @action(detail=True, methods=["post"])
     def void(self, request: Request, pk: Any = None) -> Response:
         entry = self.get_object()
-        reason = request.data.get("reason", "")
         user = request.user if request.user and request.user.is_authenticated else None
-        voided_entry = void_journal_entry(entry, user=user, reason=reason)
+        # Batch C §5.1: mandatory reason + super-admin TOTP before
+        # voiding; audit row after success. The service also refuses
+        # an empty reason, so direct callers cannot bypass it.
+        money_reason = validate_money_action_request(request)
+        voided_entry = void_journal_entry(entry, user=user, reason=money_reason)
+        record_money_action(
+            request=request, action="update", module="accounting",
+            target_model="JournalEntry", target_id=entry.id,
+            target_repr=str(getattr(entry, "voucher_no", "") or ""),
+            reason=money_reason,
+        )
         return Response(JournalEntrySerializer(voided_entry).data)
 
     @extend_schema(summary="Download official voucher PDF", tags=["Accounting - Journal Entries"])
@@ -223,7 +274,13 @@ class JournalEntryViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 class CashbookView(APIView):
     """Daily cashbook report & cashier day-end reconciliation view."""
 
-    permission_classes = [IsAuthenticated, IsAccountantOrAdmin]
+    # Batch C: GET needs accounting.view; closing needs
+    # accounting.close_cashbook (Accountant prepares, Admin closes —
+    # Clerk has no close key).
+    def get_permissions(self) -> list[Any]:
+        if self.request.method == "GET":
+            return [IsAuthenticated(), CanViewAccounting()]
+        return [IsAuthenticated(), CanCloseCashbook()]
 
     @extend_schema(
         summary="Get daily cashbook statement",
@@ -309,7 +366,8 @@ class CashbookView(APIView):
 class FinancialReportsViewSet(viewsets.ViewSet):
     """Endpoints for Trial Balance, Income Statement, and Balance Sheet."""
 
-    permission_classes = [IsAuthenticated, IsAccountantOrAdmin]
+    # Batch C: reports are reads — accounting.view only.
+    permission_classes = [IsAuthenticated, CanViewAccounting]
 
     @extend_schema(
         summary="Generate Trial Balance",

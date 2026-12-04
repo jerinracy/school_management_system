@@ -9,7 +9,10 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/lib/theme";
 import { authApi } from "@/features/auth/api/authApi";
 import { useAuthStore } from "@/features/auth/store/authStore";
-import { ProtectedRoute } from "@/features/auth/permissions";
+import {
+  DASHBOARD_MODULE_VIEW_PERMISSIONS,
+  ProtectedRoute,
+} from "@/features/auth/permissions";
 import { IdleTimeoutDialog } from "@/features/auth/components/IdleTimeoutDialog";
 
 // Core initial pages loaded eagerly for instant startup
@@ -375,7 +378,7 @@ export function AppRoutes() {
                 <Route
                   path="/exams/marks"
                   element={
-                    <ProtectedRoute perm="exams.view">
+                    <ProtectedRoute perm="exams.enter_marks">
                       <MarkEntryPage />
                     </ProtectedRoute>
                   }
@@ -454,7 +457,7 @@ export function AppRoutes() {
                 <Route
                   path="/fees/collect"
                   element={
-                    <ProtectedRoute perm="fees.change">
+                    <ProtectedRoute perm="fees.collect_payment">
                       <CounterCollectionPage />
                     </ProtectedRoute>
                   }
@@ -521,7 +524,15 @@ export function AppRoutes() {
                 <Route
                   path="/payroll/runs/:id"
                   element={
-                    <ProtectedRoute perm="payroll.view">
+                    <ProtectedRoute
+                      anyPerms={[
+                        "payroll.view",
+                        "payroll.manage",
+                        "payroll.approve",
+                        "payroll.mark_paid",
+                        "payroll.post_accounting",
+                      ]}
+                    >
                       <PayrollRunDetailPage />
                     </ProtectedRoute>
                   }
@@ -529,7 +540,7 @@ export function AppRoutes() {
                 <Route
                   path="/payroll/profiles"
                   element={
-                    <ProtectedRoute perm="payroll.view">
+                    <ProtectedRoute perm="payroll.manage">
                       <SalaryProfilesPage />
                     </ProtectedRoute>
                   }
@@ -537,7 +548,7 @@ export function AppRoutes() {
                 <Route
                   path="/payroll/structures"
                   element={
-                    <ProtectedRoute perm="payroll.view">
+                    <ProtectedRoute perm="payroll.manage">
                       <SalaryStructuresPage />
                     </ProtectedRoute>
                   }
@@ -545,7 +556,7 @@ export function AppRoutes() {
                 <Route
                   path="/payroll/loans"
                   element={
-                    <ProtectedRoute perm="payroll.view">
+                    <ProtectedRoute perm="payroll.manage">
                       <StaffLoansPage />
                     </ProtectedRoute>
                   }
@@ -765,7 +776,14 @@ export function AppRoutes() {
                     </ProtectedRoute>
                   }
                 />
-                <Route path="/system" element={<DashboardHomePage />} />
+                <Route
+                  path="/system"
+                  element={
+                    <ProtectedRoute anyPerms={DASHBOARD_MODULE_VIEW_PERMISSIONS}>
+                      <DashboardHomePage />
+                    </ProtectedRoute>
+                  }
+                />
                 {import.meta.env.DEV ? (
                   <Route path="/_design" element={<DesignSystemPage />} />
                 ) : null}

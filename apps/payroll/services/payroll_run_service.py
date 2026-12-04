@@ -351,11 +351,22 @@ def mark_payroll_run_paid(
     user: User,
     payment_reference: str = "",
 ) -> PayrollRun:
-    """Disburse an APPROVED PayrollRun and settle deducted StaffLoan installments."""
+    """Disburse an APPROVED PayrollRun and settle deducted StaffLoan installments.
+
+    Batch C SoD (D6): the user who APPROVED a run cannot mark it paid —
+    approve and mark_paid are separate keys (payroll.approve vs
+    payroll.mark_paid) and separate people. The executor is recorded on
+    PayrollRun.paid_by (new Batch C field).
+    """
     if payroll_run.is_locked:
         raise ValidationError("Locked payroll runs cannot be modified.")
     if payroll_run.status != PayrollRunStatus.APPROVED:
         raise ValidationError("Payroll run must be APPROVED before marking as PAID.")
+    if payroll_run.approved_by_id is not None and payroll_run.approved_by_id == user.id:
+        raise ValidationError(
+            "The user who approved a payroll run cannot mark it paid "
+            "(segregation of duties: approver != executor)."
+        )
 
     now = timezone.now()
     payslips = list(payroll_run.payslips.select_related("staff").all())
@@ -407,7 +418,8 @@ def mark_payroll_run_paid(
 
     payroll_run.status = PayrollRunStatus.PAID
     payroll_run.paid_at = now
-    payroll_run.save(update_fields=["status", "paid_at", "updated_at"])
+    payroll_run.paid_by = user
+    payroll_run.save(update_fields=["status", "paid_at", "paid_by", "updated_at"])
     logger.info("PayrollRun %s marked PAID by user %s", payroll_run.id, user.id)
     return payroll_run
 

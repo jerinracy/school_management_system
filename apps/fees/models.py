@@ -362,6 +362,9 @@ class StudentWaiver(TenantOwnedModel, SoftDeleteMixin):
     valid_to = models.DateField(null=True, blank=True)
 
     class Meta:
+        permissions = [
+            ("approve_waiver", "Can approve / reject waivers"),
+        ]
         ordering = ["-created_at"]
         constraints = [
             models.CheckConstraint(
@@ -471,6 +474,9 @@ class Invoice(TenantOwnedModel, SoftDeleteMixin):
     cancellation_reason = models.TextField(blank=True, default="")
 
     class Meta:
+        permissions = [
+            ("generate_invoice", "Can generate / issue invoices"),
+        ]
         ordering = ["-issue_date", "-invoice_number"]
         constraints = [
             models.UniqueConstraint(
@@ -605,6 +611,9 @@ class Payment(TenantOwnedModel, SoftDeleteMixin):
     notes = models.TextField(blank=True, default="")
 
     class Meta:
+        permissions = [
+            ("collect_payment", "Can collect payment at counter / online initiate"),
+        ]
         ordering = ["-payment_date"]
         constraints = [
             models.UniqueConstraint(
@@ -772,10 +781,21 @@ class Refund(TenantOwnedModel, SoftDeleteMixin):
     approved_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name="approved_refunds"
     )
+    processed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="processed_refunds",
+        help_text="User who executed (processed) the refund. Must differ from requested_by and approved_by (Batch C D6-style SoD).",
+    )
     processed_at = models.DateTimeField(null=True, blank=True)
     rejection_reason = models.TextField(blank=True, default="")
 
     class Meta:
+        permissions = [
+            ("refund_payment", "Can request / approve / process refunds"),
+        ]
         ordering = ["-created_at"]
         constraints = [
             models.CheckConstraint(

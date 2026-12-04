@@ -69,6 +69,12 @@ from apps.fees.models import (
     StudentWaiver,
     WaiverRule,
 )
+from apps.accounts.money_actions import (
+    record_money_action,
+    validate_money_action_request,
+)
+from apps.accounts.permissions import teacher_section_student_ids
+from apps.core.permissions import is_super_admin
 from apps.fees.permissions import (
     CanApproveWaiver,
     CanCollectOrPayAsGuardian,
@@ -77,9 +83,11 @@ from apps.fees.permissions import (
     CanManageFees,
     CanRefundPayment,
     CanRequestRefund,
+    CanViewCollection,
     CanViewFees,
     CanViewFeesOrGuardian,
     CanViewInvoiceDetail,
+    guardian_ward_ids,
     is_guardian_of_student,
 )
 from apps.fees.serializers import (
@@ -223,16 +231,72 @@ def _scoped_payment(
     raise Http404("Payment not found.")
 
 
-def _check_refund_access(request: Request, refund: Refund) -> None:
-    """404 unless the caller may act on this refund (staff of the same
-    institution with ``fees.refund``, or guardian of the student)."""
+def _visible_student_ids(request: Request, include_transactions: bool = True) -> set[Any] | None:
+    """Student ids this caller may see in fee lists, or None for "all in tenant".
+
+    Batch C §2.4 / D7: a teacher sees ONLY students in their own
+    sections (due status, no method/transaction detail — the detail
+    serializers still apply, and the teacher has no fees.view_collection
+    key for whole-school lists); a student sees only their own record;
+    a guardian sees only their wards (BOTH link shapes). Anyone with
+    fees.view / fees.view_collection and no such scope sees the tenant.
+
+    ``include_transactions=False`` (payments / receipts / advances /
+    refunds): a teacher-only viewer sees NOTHING — due status lives on
+    invoices, and teachers get no payment-method / transaction detail.
+    """
+    user = request.user
+    if not user or not user.is_authenticated:
+        return set()
+    if user.is_superuser:
+        return None
+    # A collector (fees.view_collection) sees the whole tenant even if
+    # they also hold a teacher role (allowed pair admin+teacher etc.).
+    if CanViewCollection().has_permission(request, None):
+        return None
+    # Object scopes come BEFORE the bare fees.view grant: the seeded
+    # student / guardian / teacher roles all hold fees.view, but a
+    # student must still see only their own record, a guardian only
+    # their wards, and a teacher only their own sections. Only a
+    # staff holder with no object scope sees the whole tenant.
+    teacher_ids = teacher_section_student_ids(user)
+    if teacher_ids is not None:
+        if not include_transactions:
+            return set()
+        return teacher_ids
+    if getattr(user, "user_type", None) == "student":
+        try:
+            from apps.students.models import Student as _Student
+
+            return set(
+                _Student.objects.filter(user=user).values_list("id", flat=True)
+            )
+        except Exception:
+            return set()
+    wards = guardian_ward_ids(user)
+    if wards:
+        return wards
+    if CanViewFees().has_permission(request, None):
+        return None
+    return set()
+
+
+def _check_refund_access(request: Request, refund: Refund, staff_only: bool = False) -> None:
+    """404 unless the caller may act on this refund.
+
+    Batch C: ``staff_only=True`` (approve / reject / process) must NEVER
+    return OK for a guardian of the student — the old code did, so if
+    the permission class were ever loosened to a guardian-held role, a
+    guardian could approve / reject / process their OWN refund. The
+    guardian path exists only for refund *requests* (create) and reads.
+    """
     user = request.user
     if user.is_superuser:
         return
     inst = _user_institution(user)
     if _can_refund(request) and (inst is None or refund.institution_id == inst.id):
         return
-    if is_guardian_of_student(user, refund.student):
+    if not staff_only and is_guardian_of_student(user, refund.student):
         return
     raise Http404("Refund not found.")
 
@@ -577,20 +641,20 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if user.is_superuser:
             return qs
 
-        # Staff with fees.view can view all for tenant
-        if CanViewFees().has_permission(self.request, self):
+        visible = _visible_student_ids(self.request)
+        if visible is None:
+            # Staff with fees.view can view all for tenant
             return qs
+        if not visible:
+            return qs.none()
 
-        # Guardians can view their wards' invoices
-        guardians = list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
-        if guardians:
-            wards = []
-            for g in guardians:
-                if hasattr(g, "students"):
-                    wards.extend(list(g.students.values_list("id", flat=True)))
-            return qs.filter(student_id__in=wards).exclude(status=InvoiceStatus.DRAFT)
-
-        return qs.none()
+        # Guardians see their wards' invoices (DRAFTs excluded, as before);
+        # teachers see own-section due status only (DRAFTs are not dues);
+        # students see their own.
+        qs = qs.filter(student_id__in=visible)
+        if guardian_ward_ids(user) or teacher_section_student_ids(user) is not None:
+            qs = qs.exclude(status=InvoiceStatus.DRAFT)
+        return qs
 
     @extend_schema(
         summary="Generate a single invoice for a student",
@@ -603,11 +667,29 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
 
-        student = Student.objects.get(id=d["student_id"])
-        session = AcademicSession.objects.get(id=d["session_id"])
+        # Batch C: institution scoping (was unscoped Student /
+        # AcademicSession / FeeStructure lookups — latent cross-tenant
+        # issue; only superusers could reach it before, so it was
+        # latent, not live). Non-superusers are confined to their own
+        # institution; a cross-tenant id is a 404, never a 403.
+        user = request.user
+        inst = getattr(user, "institution", None)
+        if user.is_superuser or inst is None:
+            student = Student.objects.get(id=d["student_id"])
+            session = AcademicSession.objects.get(id=d["session_id"])
+        else:
+            student = get_object_or_404(Student, id=d["student_id"], institution=inst)
+            session = get_object_or_404(
+                AcademicSession, id=d["session_id"], institution=inst
+            )
         fee_structure = None
         if d.get("fee_structure_id"):
-            fee_structure = FeeStructure.objects.get(id=d["fee_structure_id"])
+            if user.is_superuser or inst is None:
+                fee_structure = FeeStructure.objects.get(id=d["fee_structure_id"])
+            else:
+                fee_structure = get_object_or_404(
+                    FeeStructure, id=d["fee_structure_id"], institution=inst
+                )
 
         inv = generate_single_student_invoice(
             student=student,
@@ -694,6 +776,11 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["post"])
     def cancel(self, request: Request, pk: str | None = None) -> Response:
+        # Batch C §3.1: invoice cancel is Super Admin only (Admin may
+        # generate / issue, not cancel). Enforced here, not just by
+        # grants, because cancel shares the generate_invoice key.
+        if not is_super_admin(request.user):
+            raise PermissionDenied("Only a Super Admin may cancel an invoice.")
         inv = self.get_object()
         ser = InvoiceCancelSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
@@ -714,7 +801,13 @@ class InvoiceViewSet(viewsets.ModelViewSet):
 
 
 class DueListView(APIView):
-    """Query list of students with outstanding dues and defaulter metrics."""
+    """Query list of students with outstanding dues and defaulter metrics.
+
+    Batch C §3.1 / D7: the whole-school due list needs
+    ``fees.view_collection`` (Admin / Accountant / Clerk). A teacher
+    with only ``fees.view`` gets their OWN sections' due status only;
+    a student / guardian gets their own / their wards'.
+    """
 
     permission_classes = [IsAuthenticated, CanViewFees]
 
@@ -757,6 +850,18 @@ class DueListView(APIView):
 
         if inst:
             invoices = invoices.filter(institution=inst)
+        # Batch C: whole-school only with fees.view_collection; otherwise
+        # restrict to the caller's visible students (teacher own-section,
+        # student own, guardian wards). A teacher without the collection
+        # key must never see whole-school totals.
+        if not request.user.is_superuser and not CanViewCollection().has_permission(
+            request, self
+        ):
+            visible = _visible_student_ids(request)
+            if visible is None:
+                # No collection key and no scope at all: deny the list.
+                return Response([], status=status.HTTP_200_OK)
+            invoices = invoices.filter(student_id__in=visible)
         if class_id:
             try:
                 invoices = invoices.filter(enrollment__class_level_id=UUID(class_id))
@@ -839,7 +944,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
             # payer's own ward — never bare IsAuthenticated().
             return [IsAuthenticated(), CanCollectOrPayAsGuardian()]
         if self.action == "daily_collection":
-            return [IsAuthenticated(), CanViewFees()]
+            # Batch C §3.1: whole-school daily collection is
+            # fees.view_collection (teachers lose the whole-school
+            # totals they saw by accident via fees.view).
+            return [IsAuthenticated(), CanViewCollection()]
         if self.action in ["create", "update", "partial_update", "destroy"]:
             return [IsAuthenticated(), CanManageFees()]
         return [IsAuthenticated(), CanViewFeesOrGuardian()]
@@ -864,16 +972,17 @@ class PaymentViewSet(viewsets.ModelViewSet):
         qs = super().get_queryset()
         if not user or not user.is_authenticated:
             return qs.none()
-        if user.is_superuser or CanViewFees().has_permission(self.request, self):
+        if user.is_superuser:
             return qs
-        guardians = list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
-        if guardians:
-            wards = []
-            for g in guardians:
-                if hasattr(g, "students"):
-                    wards.extend(list(g.students.values_list("id", flat=True)))
-            return qs.filter(student_id__in=wards)
-        return qs.none()
+        # Batch C §2.4/D7: teachers get NO payment rows at all (due
+        # status lives on invoices); students see their own; guardians
+        # their wards. include_transactions=False enforces that.
+        visible = _visible_student_ids(self.request, include_transactions=False)
+        if visible is None:
+            return qs
+        if not visible:
+            return qs.none()
+        return qs.filter(student_id__in=visible)
 
     @extend_schema(
         summary="Record a manual counter payment (Cash, Bank, Cheque, POS)",
@@ -896,6 +1005,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
         if d.get("invoice_id"):
             invoice = _scoped_invoice(request, d["invoice_id"], student=student)
 
+        # Batch C §5.1: mandatory reason + super-admin TOTP, validated
+        # BEFORE the money moves; audit row recorded AFTER success.
+        reason = validate_money_action_request(request)
+
         # Amount is validated against the invoice due inside the service:
         # allocation is capped at due_amount and any surplus is credited
         # to the student's advance balance (never silently dropped).
@@ -912,6 +1025,15 @@ class PaymentViewSet(viewsets.ModelViewSet):
             cheque_date=d.get("cheque_date"),
             pos_approval_code=d.get("pos_approval_code", ""),
             notes=d.get("notes", ""),
+        )
+        record_money_action(
+            request=request,
+            action="create",
+            module="fees",
+            target_model="Payment",
+            target_id=payment.id,
+            target_repr=str(getattr(payment, "transaction_id", "") or ""),
+            reason=reason,
         )
         return Response(PaymentDetailSerializer(payment).data, status=status.HTTP_201_CREATED)
 
@@ -1117,23 +1239,23 @@ class MoneyReceiptViewSet(viewsets.ReadOnlyModelViewSet):
     ordering_fields = ["issued_at", "total_amount"]
 
     def get_permissions(self) -> list[Any]:
-        return [IsAuthenticated()]
+        # Batch C: was bare [IsAuthenticated()] — queryset-only
+        # protection. Now a real permission class (fees.view or guardian).
+        return [IsAuthenticated(), CanViewFeesOrGuardian()]
 
     def get_queryset(self) -> Any:
         user = self.request.user
         qs = super().get_queryset()
         if not user or not user.is_authenticated:
             return qs.none()
-        if user.is_superuser or CanViewFees().has_permission(self.request, self):
+        if user.is_superuser:
             return qs
-        guardians = list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
-        if guardians:
-            wards = []
-            for g in guardians:
-                if hasattr(g, "students"):
-                    wards.extend(list(g.students.values_list("id", flat=True)))
-            return qs.filter(student_id__in=wards)
-        return qs.none()
+        visible = _visible_student_ids(self.request, include_transactions=False)
+        if visible is None:
+            return qs
+        if not visible:
+            return qs.none()
+        return qs.filter(student_id__in=visible)
 
     @extend_schema(summary="Download or view Money Receipt PDF")
     @action(detail=True, methods=["get"], url_path="pdf")
@@ -1163,23 +1285,22 @@ class AdvanceBalanceViewSet(viewsets.ReadOnlyModelViewSet):
             # P0 fix #7: applying advance balance moves money, so it
             # needs fees.collect_payment or guardian-of-the-student.
             return [IsAuthenticated(), CanCollectOrPayAsGuardian()]
-        return [IsAuthenticated()]
+        # Batch C: was bare [IsAuthenticated()] for list/retrieve.
+        return [IsAuthenticated(), CanViewFeesOrGuardian()]
 
     def get_queryset(self) -> Any:
         user = self.request.user
         qs = super().get_queryset()
         if not user or not user.is_authenticated:
             return qs.none()
-        if user.is_superuser or CanViewFees().has_permission(self.request, self):
+        if user.is_superuser:
             return qs
-        guardians = list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
-        if guardians:
-            wards = []
-            for g in guardians:
-                if hasattr(g, "students"):
-                    wards.extend(list(g.students.values_list("id", flat=True)))
-            return qs.filter(student_id__in=wards)
-        return qs.none()
+        visible = _visible_student_ids(self.request, include_transactions=False)
+        if visible is None:
+            return qs
+        if not visible:
+            return qs.none()
+        return qs.filter(student_id__in=visible)
 
     @extend_schema(
         summary="Apply available advance balance to pay an invoice",
@@ -1259,16 +1380,14 @@ class RefundViewSet(viewsets.ModelViewSet):
         qs = super().get_queryset()
         if not user or not user.is_authenticated:
             return qs.none()
-        if user.is_superuser or CanViewFees().has_permission(self.request, self):
+        if user.is_superuser:
             return qs
-        guardians = list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
-        if guardians:
-            wards = []
-            for g in guardians:
-                if hasattr(g, "students"):
-                    wards.extend(list(g.students.values_list("id", flat=True)))
-            return qs.filter(student_id__in=wards)
-        return qs.none()
+        visible = _visible_student_ids(self.request, include_transactions=False)
+        if visible is None:
+            return qs
+        if not visible:
+            return qs.none()
+        return qs.filter(student_id__in=visible)
 
     @extend_schema(
         summary="Submit a refund request for a completed payment",
@@ -1299,8 +1418,21 @@ class RefundViewSet(viewsets.ModelViewSet):
     def approve(self, request: Request, pk: str | None = None) -> Response:
         assert isinstance(request.user, User)
         refund = self.get_object()
-        _check_refund_access(request, refund)
+        # Batch C: staff-only access (a guardian must never approve
+        # their own refund) AND Super-Admin-only decision (D5 — Admin
+        # may request / process, never approve). Reason + TOTP (§5.1)
+        # validated before the service runs; audit row after success.
+        _check_refund_access(request, refund, staff_only=True)
+        if not is_super_admin(request.user):
+            raise PermissionDenied("Only a Super Admin may approve a refund.")
+        reason = validate_money_action_request(request)
         approved = approve_refund(refund=refund, approved_by=request.user)
+        record_money_action(
+            request=request, action="approve", module="fees",
+            target_model="Refund", target_id=refund.id,
+            target_repr=f"Refund ৳{refund.amount} for {refund.student_id}",
+            reason=reason,
+        )
         return Response(RefundSerializer(approved).data, status=status.HTTP_200_OK)
 
     @extend_schema(
@@ -1312,7 +1444,13 @@ class RefundViewSet(viewsets.ModelViewSet):
     def reject(self, request: Request, pk: str | None = None) -> Response:
         assert isinstance(request.user, User)
         refund = self.get_object()
-        _check_refund_access(request, refund)
+        # Batch C: staff-only access + Super-Admin-only decision (D5),
+        # same as approve. The rejection_reason doubles as the §5.1
+        # money reason; TOTP still required for super-admins.
+        _check_refund_access(request, refund, staff_only=True)
+        if not is_super_admin(request.user):
+            raise PermissionDenied("Only a Super Admin may reject a refund.")
+        reason = validate_money_action_request(request)
         ser = RefundRejectSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
@@ -1321,6 +1459,12 @@ class RefundViewSet(viewsets.ModelViewSet):
             refund=refund,
             rejected_by=request.user,
             rejection_reason=d["rejection_reason"],
+        )
+        record_money_action(
+            request=request, action="reject", module="fees",
+            target_model="Refund", target_id=refund.id,
+            target_repr=f"Refund ৳{refund.amount} for {refund.student_id}",
+            reason=reason,
         )
         return Response(RefundSerializer(rejected).data, status=status.HTTP_200_OK)
 
@@ -1332,6 +1476,16 @@ class RefundViewSet(viewsets.ModelViewSet):
     def process(self, request: Request, pk: str | None = None) -> Response:
         assert isinstance(request.user, User)
         refund = self.get_object()
-        _check_refund_access(request, refund)
+        # Batch C: staff-only access (guardian can never process);
+        # requester != approver != processor is enforced in the refund
+        # service. Reason + TOTP (§5.1) validated before execution.
+        _check_refund_access(request, refund, staff_only=True)
+        reason = validate_money_action_request(request)
         processed = process_refund(refund=refund, processed_by=request.user)
+        record_money_action(
+            request=request, action="update", module="fees",
+            target_model="Refund", target_id=refund.id,
+            target_repr=f"Refund ৳{refund.amount} for {refund.student_id}",
+            reason=reason,
+        )
         return Response(RefundSerializer(processed).data, status=status.HTTP_200_OK)
