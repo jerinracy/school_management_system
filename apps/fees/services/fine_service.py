@@ -2,12 +2,17 @@
 
 from datetime import date
 from decimal import Decimal
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
 from apps.fees.models import FineRule, FineType, Invoice, InvoiceStatus
+
+if TYPE_CHECKING:
+    from apps.accounts.models import User
 
 
 def _calculate_fine_by_type(fine_rule: FineRule, days_overdue: int) -> Decimal:
@@ -41,6 +46,24 @@ def calculate_invoice_late_fine(
 
     fine_rule = rule or invoice.fine_rule
     if not fine_rule:
+        # Check class FeeStructure fixed penalty first if enrollment is present
+        if invoice.enrollment_id and invoice.enrollment.class_level_id:
+            from apps.fees.models import FeeStructure
+
+            fs = FeeStructure.objects.filter(
+                institution=invoice.institution,
+                session=invoice.session,
+                class_level_id=invoice.enrollment.class_level_id,
+                is_active=True,
+                is_deleted=False,
+                late_fee_amount__gt=Decimal("0.00"),
+            ).first()
+            if fs:
+                days_overdue = (ref_date - invoice.due_date).days
+                if days_overdue > fs.grace_period_days:
+                    return fs.late_fee_amount.quantize(Decimal("0.01"))
+                return Decimal("0.00")
+
         fine_rule = (
             FineRule.objects.filter(
                 institution=invoice.institution, is_active=True, is_deleted=False
@@ -127,3 +150,59 @@ def evaluate_overdue_invoices_batch(
             count += 1
 
     return count
+
+
+def waive_invoice_fine(
+    invoice: Invoice,
+    reason: str,
+    waived_by: "User | None" = None,
+) -> Invoice:
+    """Waive/remove the late fine on an invoice with a mandatory audit reason."""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValidationError({"reason": "A mandatory note/reason is required to remove penalty."})
+
+    with transaction.atomic():
+        locked = Invoice.objects.select_for_update().get(id=invoice.id)
+        if locked.status in (InvoiceStatus.PAID, InvoiceStatus.CANCELLED):
+            raise ValidationError(f"Cannot remove penalty on a {locked.status} invoice.")
+        if locked.fine_amount <= Decimal("0.00"):
+            raise ValidationError("This invoice has no penalty/fine to remove.")
+
+        new_total = max(
+            Decimal("0.00"),
+            locked.subtotal_amount - locked.waiver_amount,
+        )
+        if new_total < locked.paid_amount:
+            raise ValidationError(
+                "Cannot remove penalty because paid amount already exceeds subtotal minus waiver."
+            )
+
+        now = timezone.now()
+        locked.fine_waived_amount = (
+            locked.fine_waived_amount or Decimal("0.00")
+        ) + locked.fine_amount
+        locked.fine_amount = Decimal("0.00")
+        locked.fine_waive_reason = clean_reason
+        locked.fine_waived_by = waived_by
+        locked.fine_waived_at = now
+        locked.total_payable = new_total
+        locked.due_amount = max(Decimal("0.00"), new_total - locked.paid_amount)
+        if locked.due_amount == Decimal("0.00") and locked.paid_amount > Decimal("0.00"):
+            locked.status = InvoiceStatus.PAID
+            locked.paid_date = now.date()
+        locked.save(
+            update_fields=[
+                "fine_waived_amount",
+                "fine_amount",
+                "fine_waive_reason",
+                "fine_waived_by",
+                "fine_waived_at",
+                "total_payable",
+                "due_amount",
+                "status",
+                "paid_date",
+                "updated_at",
+            ]
+        )
+        return locked

@@ -267,6 +267,71 @@ class DailyAttendanceViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
 
         return Response(list(qs))
 
+    @action(detail=True, methods=["post"], url_path="waive-late")
+    def waive_late(self, request: Request, pk: str | None = None) -> Response:
+        """Admin / Super Admin force-override a late staff attendance entry to Present (not late)."""
+        from apps.accounts.money_actions import record_money_action
+        from apps.core.permissions import is_super_admin
+
+        user = request.user
+        is_admin_role = (
+            is_super_admin(user)
+            or getattr(user, "user_type", None) in ("superadmin", "admin")
+            or (
+                hasattr(user, "user_roles")
+                and user.user_roles.filter(role__code__in=["superadmin", "admin"]).exists()
+            )
+        )
+        if not is_admin_role:
+            return Response(
+                {"detail": "Only Admin or Super Admin can force-clear a late attendance entry."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        reason = (
+            (request.data.get("reason") or "").strip() if isinstance(request.data, dict) else ""
+        )
+        if not reason:
+            return Response(
+                {"reason": "A mandatory reason is required to override late attendance."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        daily = self.get_object()
+        if daily.status != AttendanceStatus.LATE:
+            return Response(
+                {"detail": f"Only LATE records can be force-cleared (current: {daily.status})."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        daily.status = AttendanceStatus.PRESENT
+        daily.late_overridden = True
+        daily.is_overridden = True
+        daily.override_reason = reason
+        daily.overridden_by = user
+        daily.overridden_at = timezone.now()
+        daily.save(
+            update_fields=[
+                "status",
+                "late_overridden",
+                "is_overridden",
+                "override_reason",
+                "overridden_by",
+                "overridden_at",
+                "updated_at",
+            ]
+        )
+        record_money_action(
+            request=request,
+            action="override",
+            module="attendance",
+            target_model="DailyAttendance",
+            target_id=daily.id,
+            target_repr=str(daily),
+            reason=reason,
+        )
+        return Response(DailyAttendanceSerializer(daily).data, status=status.HTTP_200_OK)
+
 
 class PeriodAttendanceViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     """Subject and period-level classroom roll call."""

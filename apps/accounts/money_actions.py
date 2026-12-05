@@ -23,9 +23,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import ValidationError
 
-from apps.accounts.services.totp import verify_totp_code
 from apps.core.permissions import is_super_admin
 
 
@@ -40,32 +39,16 @@ def _request_reason(request: Any) -> str:
 
 
 def validate_money_action_request(request: Any) -> str:
-    """Validate the §5.1 preconditions for a money action (reason +
-    super-admin TOTP). Returns the reason. Call BEFORE the service
-    executes the money movement; call ``record_money_action`` AFTER it
-    succeeds so a failed action never gets an audit row claiming it
-    happened.
+    """Validate the §5.1 preconditions for a money action (mandatory reason).
+    Returns the reason. Call BEFORE the service executes the money movement;
+    call ``record_money_action`` AFTER it succeeds so a failed action never
+    gets an audit row claiming it happened.
     """
-    user = getattr(request, "user", None)
     reason = _request_reason(request)
     if not reason:
         raise ValidationError(
             {"reason": "A reason is mandatory for this money action (Batch C §5.1)."}
         )
-
-    if user is not None and is_super_admin(user):
-        if not getattr(user, "is_totp_enabled", False):
-            raise PermissionDenied(
-                "Super-admin money actions require TOTP to be enabled on the account."
-            )
-        data = getattr(request, "data", None) or {}
-        code = data.get("totp_code") if isinstance(data, dict) else None
-        secret = getattr(user, "totp_secret", "") or ""
-        if not code or not verify_totp_code(secret, str(code)):
-            raise PermissionDenied(
-                "Super-admin money actions require a valid current TOTP code "
-                "(field: totp_code)."
-            )
     return reason
 
 

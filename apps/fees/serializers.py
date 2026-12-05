@@ -84,6 +84,8 @@ class FeeStructureSerializer(serializers.ModelSerializer):
             "class_level_name",
             "group",
             "name",
+            "late_fee_amount",
+            "grace_period_days",
             "is_active",
             "items",
             "created_at",
@@ -228,6 +230,14 @@ class InvoiceSerializer(serializers.ModelSerializer):
     student_code = serializers.CharField(source="student.student_id", read_only=True)
     student_name = serializers.CharField(source="student.name_en", read_only=True)
     session_name = serializers.CharField(source="session.name", read_only=True)
+    roll_number = serializers.CharField(source="enrollment.roll_no", read_only=True, default="")
+    class_name = serializers.CharField(
+        source="enrollment.class_level.name", read_only=True, default=""
+    )
+    section_name = serializers.CharField(
+        source="enrollment.section.name", read_only=True, default=""
+    )
+    lines = InvoiceLineSerializer(many=True, read_only=True)
 
     class Meta:
         model = Invoice
@@ -239,6 +249,9 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "student_code",
             "student_name",
             "enrollment",
+            "roll_number",
+            "class_name",
+            "section_name",
             "session",
             "session_name",
             "invoice_type",
@@ -248,6 +261,8 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "subtotal_amount",
             "waiver_amount",
             "fine_amount",
+            "fine_waived_amount",
+            "fine_waive_reason",
             "total_payable",
             "paid_amount",
             "due_amount",
@@ -257,6 +272,7 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "paid_date",
             "pdf_receipt",
             "cancellation_reason",
+            "lines",
             "created_at",
             "updated_at",
         ]
@@ -267,6 +283,8 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "subtotal_amount",
             "waiver_amount",
             "fine_amount",
+            "fine_waived_amount",
+            "fine_waive_reason",
             "total_payable",
             "paid_amount",
             "due_amount",
@@ -356,6 +374,17 @@ class InvoiceCancelSerializer(serializers.Serializer):
     reason = serializers.CharField(required=True, min_length=3)
 
 
+class InvoiceWaiveFineSerializer(serializers.Serializer):
+    reason = serializers.CharField(required=True, allow_blank=False)
+
+
+class InvoiceSyncArrearsSerializer(serializers.Serializer):
+    billing_month = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1, max_value=12
+    )
+    billing_year = serializers.IntegerField(required=False, allow_null=True)
+
+
 class DueListItemSerializer(serializers.Serializer):
     student_id = serializers.CharField()
     student_name_en = serializers.CharField()
@@ -416,14 +445,32 @@ class MoneyReceiptSerializer(serializers.ModelSerializer):
 
 
 class PaymentSerializer(serializers.ModelSerializer):
+    student_code = serializers.CharField(source="student.student_id", read_only=True)
     student_name_en = serializers.CharField(source="student.name_en", read_only=True)
+    roll_number = serializers.CharField(
+        source="invoice.enrollment.roll_no", read_only=True, default=""
+    )
+    class_name = serializers.CharField(
+        source="invoice.enrollment.class_level.name", read_only=True, default=""
+    )
+    section_name = serializers.CharField(
+        source="invoice.enrollment.section.name", read_only=True, default=""
+    )
     invoice_number = serializers.CharField(
         source="invoice.invoice_number", read_only=True, default=None
+    )
+    billing_month = serializers.IntegerField(
+        source="invoice.billing_month", read_only=True, default=None
+    )
+    billing_year = serializers.IntegerField(
+        source="invoice.billing_year", read_only=True, default=None
     )
     received_by_name = serializers.CharField(
         source="received_by.get_full_name", read_only=True, default=None
     )
     receipt_number = serializers.SerializerMethodField()
+    display_channel = serializers.SerializerMethodField()
+    receipt_id = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
@@ -431,10 +478,17 @@ class PaymentSerializer(serializers.ModelSerializer):
             "id",
             "institution",
             "student",
+            "student_code",
             "student_name_en",
+            "roll_number",
+            "class_name",
+            "section_name",
             "invoice",
             "invoice_number",
+            "billing_month",
+            "billing_year",
             "payment_method",
+            "display_channel",
             "amount",
             "status",
             "transaction_id",
@@ -451,7 +505,12 @@ class PaymentSerializer(serializers.ModelSerializer):
             "received_by",
             "received_by_name",
             "gateway_payload",
+            "bank_name",
+            "branch_name",
+            "bank_receipt_number",
+            "paid_by_name",
             "notes",
+            "receipt_id",
             "receipt_number",
             "created_at",
             "updated_at",
@@ -479,9 +538,28 @@ class PaymentSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def get_receipt_id(self, obj: Payment) -> str | None:
+        receipt = getattr(obj, "receipt", None)
+        return str(receipt.id) if receipt else None
+
     def get_receipt_number(self, obj: Payment) -> str | None:
         receipt = getattr(obj, "receipt", None)
         return receipt.receipt_number if receipt else None
+
+    def get_display_channel(self, obj: Payment) -> str:
+        if obj.payment_method in (
+            PaymentMethod.SSLCOMMERZ,
+            PaymentMethod.BKASH,
+            PaymentMethod.NAGAD,
+            PaymentMethod.ROCKET,
+            PaymentMethod.AAMARPAY,
+        ):
+            return "Online"
+        if obj.payment_method == PaymentMethod.BANK:
+            return "Bank"
+        if obj.payment_method == PaymentMethod.CASH:
+            return "Cash"
+        return obj.get_payment_method_display()
 
 
 class PaymentDetailSerializer(PaymentSerializer):
@@ -509,6 +587,10 @@ class CounterPaymentSerializer(serializers.Serializer):
     )
     idempotency_key = serializers.CharField(required=False, allow_blank=True, default="")
     bank_name = serializers.CharField(required=False, allow_blank=True, default="")
+    branch_name = serializers.CharField(required=False, allow_blank=True, default="")
+    bank_receipt_number = serializers.CharField(required=False, allow_blank=True, default="")
+    paid_by_name = serializers.CharField(required=False, allow_blank=True, default="")
+    payment_date = serializers.DateField(required=False, allow_null=True)
     cheque_no = serializers.CharField(required=False, allow_blank=True, default="")
     cheque_date = serializers.DateField(required=False, allow_null=True)
     pos_approval_code = serializers.CharField(required=False, allow_blank=True, default="")

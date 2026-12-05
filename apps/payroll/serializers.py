@@ -7,10 +7,12 @@ from rest_framework import serializers
 
 from apps.payroll.models import (
     AbsenceDeductionBasis,
+    PayrollAttendanceRule,
     PayrollRun,
     Payslip,
     PayslipLine,
     SalaryComponent,
+    SalaryPaymentMethod,
     SalaryStructure,
     SalaryStructureLine,
     StaffLoan,
@@ -280,6 +282,10 @@ class PayslipSerializer(serializers.ModelSerializer):
     month = serializers.IntegerField(source="payroll_run.month", read_only=True)
     year = serializers.IntegerField(source="payroll_run.year", read_only=True)
     run_status = serializers.CharField(source="payroll_run.status", read_only=True)
+    staff_type = serializers.CharField(source="staff.staff_type", read_only=True)
+    staff_type_display = serializers.CharField(
+        source="staff.get_staff_type_display", read_only=True
+    )
     lines = PayslipLineSerializer(many=True, read_only=True)
 
     class Meta:
@@ -294,6 +300,8 @@ class PayslipSerializer(serializers.ModelSerializer):
             "staff_employee_id",
             "staff_name_en",
             "staff_name_bn",
+            "staff_type",
+            "staff_type_display",
             "working_days",
             "present_days",
             "late_days",
@@ -302,8 +310,10 @@ class PayslipSerializer(serializers.ModelSerializer):
             "unpaid_leave_days",
             "absent_days",
             "overtime_hours",
+            "proxy_count",
             "basic_salary",
             "overtime_amount",
+            "proxy_bonus_amount",
             "bonus_amount",
             "gross_earnings",
             "absence_deduction_amount",
@@ -315,6 +325,7 @@ class PayslipSerializer(serializers.ModelSerializer):
             "payment_method",
             "is_paid",
             "paid_at",
+            "paid_amount",
             "payment_reference",
             "notes",
             "lines",
@@ -322,6 +333,51 @@ class PayslipSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = fields
+
+
+class PayrollAttendanceRuleSerializer(serializers.ModelSerializer):
+    """Serializer for role/staff-type attendance penalty & proxy bonus rules."""
+
+    staff_type_display = serializers.CharField(source="get_staff_type_display", read_only=True)
+
+    class Meta:
+        model = PayrollAttendanceRule
+        fields = [
+            "id",
+            "institution",
+            "staff_type",
+            "staff_type_display",
+            "late_threshold",
+            "late_penalty_amount",
+            "absent_penalty_amount",
+            "proxy_bonus_amount",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "institution", "created_at", "updated_at"]
+
+
+class PayslipMakePaymentSerializer(serializers.Serializer):
+    """Input serializer for individual Payslip disbursement."""
+
+    amount = serializers.DecimalField(
+        max_digits=12, decimal_places=2, required=False, allow_null=True
+    )
+    penalty_amount = serializers.DecimalField(
+        max_digits=12, decimal_places=2, required=False, allow_null=True
+    )
+    bonus_amount = serializers.DecimalField(
+        max_digits=12, decimal_places=2, required=False, allow_null=True
+    )
+    payment_method = serializers.ChoiceField(
+        choices=SalaryPaymentMethod.choices,
+        required=False,
+        default=SalaryPaymentMethod.BANK_TRANSFER,
+    )
+    payment_reference = serializers.CharField(required=False, allow_blank=True, default="")
+    payment_date = serializers.DateField(required=False, allow_null=True)
+    notes = serializers.CharField(required=False, allow_blank=True, default="")
+    reason = serializers.CharField(required=False, allow_blank=True, default="")
 
 
 class PayrollRunSerializer(serializers.ModelSerializer):

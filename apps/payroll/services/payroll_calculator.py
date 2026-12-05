@@ -5,6 +5,9 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from django.db.models import Q
+
+from apps.academics.models import SubstituteAssignment
 from apps.attendance.models import AttendanceStatus, DailyAttendance
 from apps.institutions.models import Branch, Holiday, Institution
 from apps.payroll.models import (
@@ -12,6 +15,7 @@ from apps.payroll.models import (
     CalculationType,
     ComponentType,
     LoanStatus,
+    PayrollAttendanceRule,
     StaffLoan,
     StaffSalaryProfile,
 )
@@ -173,6 +177,19 @@ def get_staff_monthly_attendance_summary(
     counted_paid_leave += Decimal(len(paid_leave_dates - leave_dates_seen))
     counted_unpaid_leave += Decimal(len(unpaid_leave_dates - leave_dates_seen))
 
+    proxy_filter = Q(substitute_staff=staff)
+    if getattr(staff, "user_id", None):
+        proxy_filter |= Q(substitute_teacher_id=staff.user_id)
+    proxy_count = (
+        SubstituteAssignment.objects.filter(
+            institution=institution,
+            slot_date__range=(month_start, month_end),
+            is_deleted=False,
+        )
+        .filter(proxy_filter)
+        .count()
+    )
+
     return {
         "present_days": present_days,
         "late_days": late_days,
@@ -180,6 +197,7 @@ def get_staff_monthly_attendance_summary(
         "paid_leave_days": counted_paid_leave,
         "unpaid_leave_days": counted_unpaid_leave,
         "absent_days": Decimal(absent_days),
+        "proxy_count": proxy_count,
     }
 
 
@@ -332,12 +350,53 @@ def _compute_absence_deduction(
     absence_deduction_basis: str,
     basic_salary: Decimal,
     regular_earnings: Decimal,
+    attendance_rule: PayrollAttendanceRule | None = None,
 ) -> tuple[Decimal, dict[str, Any] | None]:
-    """Compute pro-rata absence, LWP, half-day, and late-conversion deduction."""
+    """Compute absence, LWP, half-day, and late penalty deduction using role rule or pro-rata."""
     absent_days = Decimal(str(attendance_summary.get("absent_days", 0)))
     unpaid_leave_days = Decimal(str(attendance_summary.get("unpaid_leave_days", 0)))
     half_days = int(attendance_summary.get("half_days", 0))
     late_days = int(attendance_summary.get("late_days", 0))
+
+    if attendance_rule is not None:
+        late_units = (
+            late_days // attendance_rule.late_threshold if attendance_rule.late_threshold > 0 else 0
+        )
+        abs_equiv = absent_days + unpaid_leave_days + (Decimal(half_days) * Decimal("0.5"))
+        basis_amount = (
+            regular_earnings
+            if absence_deduction_basis == AbsenceDeductionBasis.GROSS
+            else basic_salary
+        )
+        daily_rate = (basis_amount / Decimal(working_days)) if working_days > 0 else Decimal("0.00")
+
+        if attendance_rule.absent_penalty_amount > Decimal("0.00"):
+            abs_deduction = q2(abs_equiv * attendance_rule.absent_penalty_amount)
+        else:
+            capped_abs = (
+                min(abs_equiv, Decimal(working_days)) if working_days > 0 else Decimal("0.0")
+            )
+            abs_deduction = q2(daily_rate * capped_abs)
+
+        if attendance_rule.late_penalty_amount > Decimal("0.00"):
+            late_deduction = q2(Decimal(late_units) * attendance_rule.late_penalty_amount)
+        else:
+            late_deduction = q2(daily_rate * Decimal(late_units))
+
+        amount = q2(abs_deduction + late_deduction)
+        if amount <= Decimal("0.00"):
+            return Decimal("0.00"), None
+
+        line = {
+            "component": None,
+            "code": "ABSENCE",
+            "name_en": "Absence / LWP / Late Penalty",
+            "name_bn": "অনুপস্থিতি ও বিলম্ব জরিমানা",
+            "line_type": ComponentType.DEDUCTION,
+            "amount": amount,
+            "notes": f"Absent: {abs_equiv}d, Late: {late_days}d ({late_units} penalty unit(s))",
+        }
+        return amount, line
 
     late_equiv = (
         Decimal(late_days // profile.late_days_per_absent)
@@ -479,14 +538,43 @@ def calculate_payslip_breakdown(
     overtime_hours: Decimal = Decimal("0.00"),
     bonus_amount: Decimal = Decimal("0.00"),
     bonus_notes: str = "",
+    attendance_rule: PayrollAttendanceRule | None = None,
 ) -> dict[str, Any]:
-    """Compute itemized earnings, deductions, PF, loan recoveries, and net payable."""
+    """Compute itemized earnings, deductions, PF, loan recoveries, proxy bonus, and net payable."""
     basic_salary = q2(profile.basic_salary)
     ordered_specs = _resolve_effective_component_specs(profile)
+
+    if attendance_rule is None and getattr(profile, "staff_id", None):
+        attendance_rule = PayrollAttendanceRule.objects.filter(
+            institution_id=profile.institution_id,
+            staff_type=profile.staff.staff_type,
+            is_deleted=False,
+        ).first()
 
     earning_lines, regular_earnings, overtime_amt, bonus_amt, gross_earnings = _compute_earnings(
         profile, ordered_specs, basic_salary, overtime_hours, bonus_amount, bonus_notes
     )
+
+    proxy_count = int(attendance_summary.get("proxy_count", 0))
+    proxy_bonus_amt = Decimal("0.00")
+    if (
+        attendance_rule is not None
+        and attendance_rule.proxy_bonus_amount > Decimal("0.00")
+        and proxy_count > 0
+    ):
+        proxy_bonus_amt = q2(Decimal(proxy_count) * attendance_rule.proxy_bonus_amount)
+        earning_lines.append(
+            {
+                "component": None,
+                "code": "PROXY_BONUS",
+                "name_en": "Proxy / Substitute Class Bonus",
+                "name_bn": "প্রক্সি ক্লাস বোনাস",
+                "line_type": ComponentType.EARNING,
+                "amount": proxy_bonus_amt,
+                "notes": f"{proxy_count} proxy class(es) @ ৳{attendance_rule.proxy_bonus_amount}",
+            }
+        )
+        gross_earnings = q2(gross_earnings + proxy_bonus_amt)
 
     deduction_lines: list[dict[str, Any]] = []
     absence_deduction_amount, abs_line = _compute_absence_deduction(
@@ -496,6 +584,7 @@ def calculate_payslip_breakdown(
         absence_deduction_basis,
         basic_salary,
         regular_earnings,
+        attendance_rule=attendance_rule,
     )
     if abs_line:
         deduction_lines.append(abs_line)
@@ -521,6 +610,8 @@ def calculate_payslip_breakdown(
     return {
         "basic_salary": basic_salary,
         "overtime_amount": overtime_amt,
+        "proxy_count": proxy_count,
+        "proxy_bonus_amount": proxy_bonus_amt,
         "bonus_amount": bonus_amt,
         "gross_earnings": gross_earnings,
         "absence_deduction_amount": absence_deduction_amount,

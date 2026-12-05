@@ -26,6 +26,7 @@ P0 hardening (Batch A, 2026-12-04 — DRAFT, sandbox only):
   P1 #20, pinned by test): the service layer settles any non-PAID /
   non-CANCELLED invoice, and changing that is a separate fix.
 """
+
 import logging
 from decimal import Decimal
 from typing import Any
@@ -50,6 +51,12 @@ from rest_framework.views import APIView
 
 from apps.academics.models import ClassLevel
 from apps.accounts.models import User
+from apps.accounts.money_actions import (
+    record_money_action,
+    validate_money_action_request,
+)
+from apps.accounts.permissions import teacher_section_student_ids
+from apps.core.permissions import is_super_admin
 from apps.fees.gateways import get_gateway_adapter
 from apps.fees.models import (
     AdvanceBalance,
@@ -69,12 +76,6 @@ from apps.fees.models import (
     StudentWaiver,
     WaiverRule,
 )
-from apps.accounts.money_actions import (
-    record_money_action,
-    validate_money_action_request,
-)
-from apps.accounts.permissions import teacher_section_student_ids
-from apps.core.permissions import is_super_admin
 from apps.fees.permissions import (
     CanApproveWaiver,
     CanCollectOrPayAsGuardian,
@@ -108,6 +109,8 @@ from apps.fees.serializers import (
     InvoiceDetailSerializer,
     InvoiceSerializer,
     InvoiceSingleGenerateSerializer,
+    InvoiceSyncArrearsSerializer,
+    InvoiceWaiveFineSerializer,
     MoneyReceiptSerializer,
     OnlinePaymentInitiateResponseSerializer,
     OnlinePaymentInitiateSerializer,
@@ -141,9 +144,13 @@ from apps.fees.services import (
     reject_student_waiver,
     request_refund,
 )
+from apps.fees.services.fine_service import waive_invoice_fine
+from apps.fees.services.invoice_service import (
+    ensure_monthly_invoices_for_period,
+    sync_overdue_and_arrears,
+)
 from apps.institutions.models import AcademicSession
 from apps.students.models import Student
-
 
 logger = logging.getLogger(__name__)
 
@@ -190,9 +197,7 @@ def _scoped_student(request: Request, student_id: Any) -> Student:
     raise Http404("Student not found.")
 
 
-def _scoped_invoice(
-    request: Request, invoice_id: Any, student: Student | None = None
-) -> Invoice:
+def _scoped_invoice(request: Request, invoice_id: Any, student: Student | None = None) -> Invoice:
     """Load an invoice the caller may pay for, or 404.
 
     When ``student`` is given, the lookup itself enforces
@@ -211,9 +216,7 @@ def _scoped_invoice(
     raise Http404("Invoice not found.")
 
 
-def _scoped_payment(
-    request: Request, payment_id: Any, staff_check: Any = None
-) -> Payment:
+def _scoped_payment(request: Request, payment_id: Any, staff_check: Any = None) -> Payment:
     """Load a payment the caller may act on, or 404.
 
     ``staff_check`` is ``_can_collect`` (verify) or ``_can_refund``
@@ -268,9 +271,7 @@ def _visible_student_ids(request: Request, include_transactions: bool = True) ->
         try:
             from apps.students.models import Student as _Student
 
-            return set(
-                _Student.objects.filter(user=user).values_list("id", flat=True)
-            )
+            return set(_Student.objects.filter(user=user).values_list("id", flat=True))
         except Exception:
             return set()
     wards = guardian_ward_ids(user)
@@ -353,9 +354,7 @@ def _find_webhook_payment(payload: dict[str, Any]) -> Payment | None:
 
     tran_id_field = payload.get("tran_id")
     for candidate in candidates:
-        payment = Payment.objects.filter(
-            gateway_order_id=candidate, status__in=pending
-        ).first()
+        payment = Payment.objects.filter(gateway_order_id=candidate, status__in=pending).first()
         if payment is None:
             continue
         if tran_id_field is not None and str(tran_id_field) != str(payment.id):
@@ -594,9 +593,14 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         "invoice_type",
         "billing_month",
         "billing_year",
-        "status",
     ]
-    search_fields = ["invoice_number", "student__student_id", "student__name_en", "title"]
+    search_fields = [
+        "invoice_number",
+        "student__student_id",
+        "student__name_en",
+        "enrollment__roll_no",
+        "title",
+    ]
     ordering_fields = ["issue_date", "due_date", "invoice_number", "total_payable"]
 
     def get_serializer_class(self) -> type[serializers.ModelSerializer]:
@@ -607,8 +611,17 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     def get_permissions(self) -> list[Any]:
         if self.action in ["create", "update", "partial_update", "destroy"]:
             return [IsAuthenticated(), CanManageFees()]
-        if self.action in ["generate_single", "bulk_preview", "bulk_generate", "issue", "cancel"]:
+        if self.action in [
+            "generate_single",
+            "bulk_preview",
+            "bulk_generate",
+            "sync_overdue_and_arrears",
+            "issue",
+            "cancel",
+        ]:
             return [IsAuthenticated(), CanGenerateInvoices()]
+        if self.action == "waive_fine":
+            return [IsAuthenticated(), CanCollectPayment()]
         return [IsAuthenticated(), CanViewInvoiceDetail()]
 
     # P0 fix #6: invoices are created only via generate-single /
@@ -631,9 +644,35 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         user = self.request.user
         qs = (
             Invoice.objects.filter(is_deleted=False)
-            .select_related("student", "enrollment", "session")
+            .select_related(
+                "student",
+                "enrollment",
+                "enrollment__class_level",
+                "enrollment__section",
+                "session",
+            )
             .prefetch_related("lines__fee_head")
         )
+
+        class_level_id = self.request.query_params.get("class_level")
+        if class_level_id:
+            qs = qs.filter(enrollment__class_level_id=class_level_id)
+
+        section_id = self.request.query_params.get("section")
+        if section_id:
+            qs = qs.filter(enrollment__section_id=section_id)
+
+        status_param = (self.request.query_params.get("status") or "").strip().lower()
+        if status_param == "unpaid":
+            qs = qs.filter(
+                status__in=[
+                    InvoiceStatus.ISSUED,
+                    InvoiceStatus.PARTIALLY_PAID,
+                    InvoiceStatus.OVERDUE,
+                ]
+            )
+        elif status_param:
+            qs = qs.filter(status=status_param)
 
         if not user or not user.is_authenticated:
             return qs.none()
@@ -655,6 +694,25 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if guardian_ward_ids(user) or teacher_section_student_ids(user) is not None:
             qs = qs.exclude(status=InvoiceStatus.DRAFT)
         return qs
+
+    def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        if request.query_params.get("auto_sync") == "true":
+            inst = getattr(request.user, "institution", None)
+            if inst:
+                today = timezone.localdate()
+                bm = request.query_params.get("billing_month")
+                by = request.query_params.get("billing_year")
+                req_month = int(bm) if bm and bm.isdigit() else today.month
+                req_year = int(by) if by and by.isdigit() else today.year
+                if req_year == today.year and req_month == today.month:
+                    ensure_monthly_invoices_for_period(
+                        institution=inst,
+                        billing_year=req_year,
+                        billing_month=req_month,
+                        class_level_id=request.query_params.get("class_level") or None,
+                        section_id=request.query_params.get("section") or None,
+                    )
+        return super().list(request, *args, **kwargs)
 
     @extend_schema(
         summary="Generate a single invoice for a student",
@@ -679,9 +737,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             session = AcademicSession.objects.get(id=d["session_id"])
         else:
             student = get_object_or_404(Student, id=d["student_id"], institution=inst)
-            session = get_object_or_404(
-                AcademicSession, id=d["session_id"], institution=inst
-            )
+            session = get_object_or_404(AcademicSession, id=d["session_id"], institution=inst)
         fee_structure = None
         if d.get("fee_structure_id"):
             if user.is_superuser or inst is None:
@@ -759,6 +815,26 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         return Response(res, status=status.HTTP_201_CREATED)
 
     @extend_schema(
+        summary="Evaluate overdue penalties and roll older unpaid monthly invoices into current month",
+        request=InvoiceSyncArrearsSerializer,
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    @action(detail=False, methods=["post"], url_path="sync-overdue-and-arrears")
+    def sync_overdue_and_arrears(self, request: Request) -> Response:
+        ser = InvoiceSyncArrearsSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d = ser.validated_data
+        inst = getattr(request.user, "institution", None)
+        if not inst:
+            return Response({"fines_updated": 0, "arrears_rolled": 0}, status=status.HTTP_200_OK)
+        res = sync_overdue_and_arrears(
+            institution=inst,
+            billing_year=d.get("billing_year"),
+            billing_month=d.get("billing_month"),
+        )
+        return Response(res, status=status.HTTP_200_OK)
+
+    @extend_schema(
         summary="Transition draft invoice to issued status",
         request=None,
         responses={200: InvoiceSerializer},
@@ -786,6 +862,32 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         ser.is_valid(raise_exception=True)
         cancelled = cancel_invoice(inv, reason=ser.validated_data["reason"])
         return Response(InvoiceSerializer(cancelled).data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        summary="Remove/waive late penalty on an invoice with mandatory note",
+        request=InvoiceWaiveFineSerializer,
+        responses={200: InvoiceSerializer},
+    )
+    @action(detail=True, methods=["post"], url_path="waive-fine")
+    def waive_fine(self, request: Request, pk: str | None = None) -> Response:
+        assert isinstance(request.user, User)
+        ser = InvoiceWaiveFineSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        reason = validate_money_action_request(request)
+        inv = self.get_object()
+        updated = waive_invoice_fine(
+            inv, reason=ser.validated_data["reason"], waived_by=request.user
+        )
+        record_money_action(
+            request=request,
+            action="override",
+            module="fees",
+            target_model="Invoice",
+            target_id=updated.id,
+            target_repr=updated.invoice_number,
+            reason=reason,
+        )
+        return Response(InvoiceSerializer(updated).data, status=status.HTTP_200_OK)
 
     @extend_schema(
         summary="Download bilingual invoice / payment demand slip PDF",
@@ -854,9 +956,7 @@ class DueListView(APIView):
         # restrict to the caller's visible students (teacher own-section,
         # student own, guardian wards). A teacher without the collection
         # key must never see whole-school totals.
-        if not request.user.is_superuser and not CanViewCollection().has_permission(
-            request, self
-        ):
+        if not request.user.is_superuser and not CanViewCollection().has_permission(request, self):
             visible = _visible_student_ids(request)
             if visible is None:
                 # No collection key and no scope at all: deny the list.
@@ -912,7 +1012,14 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
     queryset = (
         Payment.objects.filter(is_deleted=False)
-        .select_related("student", "invoice", "received_by", "receipt")
+        .select_related(
+            "student",
+            "invoice",
+            "invoice__enrollment__class_level",
+            "invoice__enrollment__section",
+            "received_by",
+            "receipt",
+        )
         .prefetch_related("allocations__invoice_line__fee_head")
     )
     serializer_class = PaymentSerializer
@@ -970,6 +1077,33 @@ class PaymentViewSet(viewsets.ModelViewSet):
     def get_queryset(self) -> Any:
         user = self.request.user
         qs = super().get_queryset()
+        channel = (self.request.query_params.get("channel") or "").strip().lower()
+        if channel == "online":
+            qs = qs.filter(
+                payment_method__in=[
+                    PaymentMethod.SSLCOMMERZ,
+                    PaymentMethod.BKASH,
+                    PaymentMethod.NAGAD,
+                    PaymentMethod.ROCKET,
+                    PaymentMethod.AAMARPAY,
+                ]
+            )
+        elif channel == "bank":
+            qs = qs.filter(payment_method=PaymentMethod.BANK)
+        elif channel == "online_or_bank":
+            qs = qs.filter(
+                payment_method__in=[
+                    PaymentMethod.BANK,
+                    PaymentMethod.SSLCOMMERZ,
+                    PaymentMethod.BKASH,
+                    PaymentMethod.NAGAD,
+                    PaymentMethod.ROCKET,
+                    PaymentMethod.AAMARPAY,
+                ]
+            )
+        elif channel == "cash":
+            qs = qs.filter(payment_method=PaymentMethod.CASH)
+
         if not user or not user.is_authenticated:
             return qs.none()
         if user.is_superuser:
@@ -1021,6 +1155,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
             invoice=invoice,
             idempotency_key=d.get("idempotency_key") or None,
             bank_name=d.get("bank_name", ""),
+            branch_name=d.get("branch_name", ""),
+            bank_receipt_number=d.get("bank_receipt_number", ""),
+            paid_by_name=d.get("paid_by_name", ""),
+            payment_date=d.get("payment_date"),
             cheque_no=d.get("cheque_no", ""),
             cheque_date=d.get("cheque_date"),
             pos_approval_code=d.get("pos_approval_code", ""),
@@ -1055,9 +1193,12 @@ class PaymentViewSet(viewsets.ModelViewSet):
         # service charges invoice.due_amount (server truth).
         invoice = _scoped_invoice(request, d["invoice_id"])
         urls = {
-            "success_url": d.get("success_url", ""),
-            "fail_url": d.get("fail_url", ""),
-            "cancel_url": d.get("cancel_url", ""),
+            "success_url": d.get("success_url")
+            or request.build_absolute_uri("/api/v1/fees/payments/callback/success/"),
+            "fail_url": d.get("fail_url")
+            or request.build_absolute_uri("/api/v1/fees/payments/callback/fail/"),
+            "cancel_url": d.get("cancel_url")
+            or request.build_absolute_uri("/api/v1/fees/payments/callback/cancel/"),
         }
         res = initiate_online_payment(
             invoice=invoice,
@@ -1096,7 +1237,12 @@ class PaymentViewSet(viewsets.ModelViewSet):
             **raw,
             **{k: (str(v) if isinstance(v, UUID) else v) for k, v in d.items()},
         }
-        completed_payment = complete_online_payment(payment, verification_params=verification_params)
+        try:
+            completed_payment = complete_online_payment(
+                payment, verification_params=verification_params
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError({"detail": exc.messages}) from exc
         return Response(PaymentDetailSerializer(completed_payment).data, status=status.HTTP_200_OK)
 
     @extend_schema(
@@ -1136,8 +1282,7 @@ class PaymentViewSet(viewsets.ModelViewSet):
             # succeed; the payment is never settled either way, and the
             # rejection is logged for ops to see.
             logger.warning(
-                "Webhook %s ignored: IPN signature/server validation failed "
-                "for tran_id=%r.",
+                "Webhook %s ignored: IPN signature/server validation failed " "for tran_id=%r.",
                 gateway,
                 payload.get("tran_id"),
             )
@@ -1175,6 +1320,56 @@ class PaymentViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_200_OK,
             )
         return Response({"status": "accepted"}, status=status.HTTP_200_OK)
+
+    @extend_schema(exclude=True)
+    @action(
+        detail=False,
+        methods=["get", "post"],
+        url_path=r"callback/(?P<outcome>success|fail|cancel)",
+        permission_classes=[AllowAny],
+    )
+    def callback(self, request: Request, outcome: str = "success") -> HttpResponse:
+        """Handle browser/WebView redirect callbacks from payment gateways."""
+        raw_data = (
+            request.data.dict() if hasattr(request.data, "dict") else dict(request.data or {})
+        )
+        params = {**request.query_params.dict(), **raw_data}
+        payment_ref = str(params.get("tran_id") or params.get("payment_id") or "").strip()
+
+        if outcome == "success" and payment_ref:
+            payment = Payment.objects.filter(id=payment_ref).first()
+            if payment and payment.status != PaymentStatus.SUCCESSFUL:
+                try:
+                    complete_online_payment(payment, verification_params=params)
+                except DjangoValidationError as exc:
+                    logger.warning(
+                        "Gateway callback verification held/failed for payment %s: %s",
+                        payment_ref,
+                        exc,
+                    )
+
+        title = (
+            "Payment Successful"
+            if outcome == "success"
+            else ("Payment Cancelled" if outcome == "cancel" else "Payment Failed")
+        )
+        color = (
+            "#059669" if outcome == "success" else ("#d97706" if outcome == "cancel" else "#dc2626")
+        )
+        html = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{title}</title></head>"
+            "<body style='font-family:sans-serif;display:flex;align-items:center;"
+            "justify-content:center;min-height:100vh;margin:0;background:#f8fafc;'>"
+            "<div style='text-align:center;padding:24px;background:#fff;border-radius:12px;"
+            "box-shadow:0 2px 12px rgba(0,0,0,0.06);max-width:340px;'>"
+            f"<h2 style='color:{color};margin:0 0 8px;'>{title}</h2>"
+            "<p style='color:#475569;font-size:14px;margin:0;'>"
+            "Returning to School Management App..."
+            "</p></div></body></html>"
+        )
+        return HttpResponse(html, content_type="text/html", status=200)
 
     @extend_schema(
         summary="Daily collection report grouped by payment method",
@@ -1428,8 +1623,11 @@ class RefundViewSet(viewsets.ModelViewSet):
         reason = validate_money_action_request(request)
         approved = approve_refund(refund=refund, approved_by=request.user)
         record_money_action(
-            request=request, action="approve", module="fees",
-            target_model="Refund", target_id=refund.id,
+            request=request,
+            action="approve",
+            module="fees",
+            target_model="Refund",
+            target_id=refund.id,
             target_repr=f"Refund ৳{refund.amount} for {refund.student_id}",
             reason=reason,
         )
@@ -1461,8 +1659,11 @@ class RefundViewSet(viewsets.ModelViewSet):
             rejection_reason=d["rejection_reason"],
         )
         record_money_action(
-            request=request, action="reject", module="fees",
-            target_model="Refund", target_id=refund.id,
+            request=request,
+            action="reject",
+            module="fees",
+            target_model="Refund",
+            target_id=refund.id,
             target_repr=f"Refund ৳{refund.amount} for {refund.student_id}",
             reason=reason,
         )
@@ -1483,8 +1684,11 @@ class RefundViewSet(viewsets.ModelViewSet):
         reason = validate_money_action_request(request)
         processed = process_refund(refund=refund, processed_by=request.user)
         record_money_action(
-            request=request, action="update", module="fees",
-            target_model="Refund", target_id=refund.id,
+            request=request,
+            action="update",
+            module="fees",
+            target_model="Refund",
+            target_id=refund.id,
             target_repr=f"Refund ৳{refund.amount} for {refund.student_id}",
             reason=reason,
         )

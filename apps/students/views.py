@@ -88,7 +88,14 @@ class StudentViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     pagination_class = StandardResultsSetPagination
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ["status", "gender", "religion", "blood_group"]
-    search_fields = ["student_id", "name_en", "name_bn", "birth_reg_no", "emergency_contact_phone"]
+    search_fields = [
+        "student_id",
+        "name_en",
+        "name_bn",
+        "birth_reg_no",
+        "emergency_contact_phone",
+        "enrollments__roll_no",
+    ]
     ordering_fields = ["student_id", "name_en", "admission_date", "created_at"]
     ordering = ["student_id"]
 

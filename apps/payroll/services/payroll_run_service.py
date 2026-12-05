@@ -2,6 +2,7 @@
 
 import calendar
 import logging
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -107,8 +108,10 @@ def _rebuild_payslip_from_breakdown(
             "unpaid_leave_days": summary["unpaid_leave_days"],
             "absent_days": summary["absent_days"],
             "overtime_hours": overtime_hours,
+            "proxy_count": breakdown["proxy_count"],
             "basic_salary": breakdown["basic_salary"],
             "overtime_amount": breakdown["overtime_amount"],
+            "proxy_bonus_amount": breakdown["proxy_bonus_amount"],
             "bonus_amount": breakdown["bonus_amount"],
             "gross_earnings": breakdown["gross_earnings"],
             "absence_deduction_amount": breakdown["absence_deduction_amount"],
@@ -437,3 +440,105 @@ def lock_payroll_run(payroll_run: PayrollRun, user: User) -> PayrollRun:
     payroll_run.save(update_fields=["status", "is_locked", "updated_at"])
     logger.info("PayrollRun %s locked by user %s", payroll_run.id, user.id)
     return payroll_run
+
+
+@transaction.atomic
+def make_payslip_payment(
+    payslip: Payslip,
+    user: User,
+    amount: Decimal | None = None,
+    penalty_amount: Decimal | None = None,
+    bonus_amount: Decimal | None = None,
+    payment_method: str | None = None,
+    payment_reference: str = "",
+    payment_date: date | None = None,
+    notes: str = "",
+) -> Payslip:
+    """Record payment for an individual Payslip (with optional penalty/bonus adjustment)."""
+    locked = Payslip.objects.select_for_update().select_related("payroll_run").get(id=payslip.id)
+    if locked.payroll_run.is_locked or locked.payroll_run.status == PayrollRunStatus.LOCKED:
+        raise ValidationError("Cannot make payment on a LOCKED payroll run.")
+    if locked.is_paid:
+        raise ValidationError("This payslip is already marked as paid.")
+
+    if penalty_amount is not None:
+        if penalty_amount < Decimal("0.00"):
+            raise ValidationError("Penalty amount cannot be negative.")
+        locked.absence_deduction_amount = q2(penalty_amount)
+
+    if bonus_amount is not None:
+        if bonus_amount < Decimal("0.00"):
+            raise ValidationError("Bonus amount cannot be negative.")
+        locked.bonus_amount = q2(bonus_amount)
+
+    if penalty_amount is not None or bonus_amount is not None:
+        # Recompute gross, total deductions, and net payable cleanly
+        other_earnings = sum(
+            (
+                ln.amount
+                for ln in locked.lines.all()
+                if ln.line_type == ComponentType.EARNING
+                and ln.name_en != "Festival / Performance Bonus"
+            ),
+            Decimal("0.00"),
+        )
+        other_deductions = sum(
+            (
+                ln.amount
+                for ln in locked.lines.all()
+                if ln.line_type == ComponentType.DEDUCTION and not ln.name_en.startswith("Absence")
+            ),
+            Decimal("0.00"),
+        )
+        locked.gross_earnings = q2(other_earnings + locked.bonus_amount)
+        locked.total_deductions = q2(other_deductions + locked.absence_deduction_amount)
+        locked.net_payable = max(
+            Decimal("0.00"), q2(locked.gross_earnings - locked.total_deductions)
+        )
+
+    now = timezone.now()
+    if payment_date is not None:
+        from datetime import datetime, time
+
+        paid_dt = timezone.make_aware(datetime.combine(payment_date, time.min))
+    else:
+        paid_dt = now
+
+    paid_amt = q2(amount) if amount is not None else locked.net_payable
+    if paid_amt <= Decimal("0.00"):
+        raise ValidationError("Payment amount must be greater than zero.")
+
+    locked.is_paid = True
+    locked.paid_at = paid_dt
+    locked.paid_amount = paid_amt
+    if payment_method:
+        locked.payment_method = payment_method
+    if payment_reference:
+        locked.payment_reference = payment_reference
+    if notes:
+        locked.notes = notes
+    locked.save(
+        update_fields=[
+            "absence_deduction_amount",
+            "bonus_amount",
+            "gross_earnings",
+            "total_deductions",
+            "net_payable",
+            "is_paid",
+            "paid_at",
+            "paid_amount",
+            "payment_method",
+            "payment_reference",
+            "notes",
+            "updated_at",
+        ]
+    )
+
+    run = locked.payroll_run
+    if run.status == PayrollRunStatus.APPROVED and not run.payslips.filter(is_paid=False).exists():
+        run.status = PayrollRunStatus.PAID
+        run.paid_at = now
+        run.paid_by = user
+        run.save(update_fields=["status", "paid_at", "paid_by", "updated_at"])
+
+    return locked

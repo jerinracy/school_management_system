@@ -60,6 +60,15 @@ export default function PayrollRunDetailPage() {
   const [isPostGlModalOpen, setIsPostGlModalOpen] = useState(false);
   const [selectedPayslip, setSelectedPayslip] = useState<Payslip | null>(null);
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
+  const [slipPayTarget, setSlipPayTarget] = useState<Payslip | null>(null);
+  const [slipPayAmount, setSlipPayAmount] = useState("");
+  const [slipPayPenalty, setSlipPayPenalty] = useState("");
+  const [slipPayBonus, setSlipPayBonus] = useState("");
+  const [slipPayDate, setSlipPayDate] = useState(new Date().toISOString().slice(0, 10));
+  const [slipPayMethod, setSlipPayMethod] = useState("bank_transfer");
+  const [slipPayRef, setSlipPayRef] = useState("");
+  const [slipPayNotes, setSlipPayNotes] = useState("");
+  const [isPayingSlip, setIsPayingSlip] = useState(false);
   const [paymentRefInput, setPaymentRefInput] = useState("");
   const [glPaymentMethod, setGlPaymentMethod] = useState("bank_transfer");
 
@@ -184,6 +193,41 @@ export default function PayrollRunDetailPage() {
       void fetchData();
     } catch {
       setNotification({ type: "error", message: t("payroll.bonusApplyFailed", "Failed to apply festival bonus.") });
+    }
+  };
+
+  const openSlipPaymentModal = (slip: Payslip) => {
+    setSlipPayTarget(slip);
+    setSlipPayAmount(Number(slip.net_payable).toFixed(2));
+    setSlipPayPenalty(Number(slip.absence_deduction_amount).toFixed(2));
+    setSlipPayBonus(Number(slip.bonus_amount).toFixed(2));
+    setSlipPayDate(new Date().toISOString().slice(0, 10));
+    setSlipPayMethod(slip.payment_method || "bank_transfer");
+    setSlipPayRef("");
+    setSlipPayNotes("");
+  };
+
+  const handleMakeSlipPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!slipPayTarget) return;
+    setIsPayingSlip(true);
+    try {
+      await payrollApi.makePayslipPayment(slipPayTarget.id, {
+        amount: slipPayAmount,
+        penalty_amount: slipPayPenalty,
+        bonus_amount: slipPayBonus,
+        payment_method: slipPayMethod,
+        payment_reference: slipPayRef.trim(),
+        payment_date: slipPayDate || undefined,
+        notes: slipPayNotes.trim() || `Salary payment for ${slipPayTarget.staff_name_en}`,
+      });
+      setSlipPayTarget(null);
+      setNotification({ type: "success", message: `Payment recorded for ${slipPayTarget.staff_name_en}.` });
+      void fetchData();
+    } catch (err: unknown) {
+      setNotification({ type: "error", message: err instanceof Error ? err.message : "Failed to record payment." });
+    } finally {
+      setIsPayingSlip(false);
     }
   };
 
@@ -502,15 +546,37 @@ export default function PayrollRunDetailPage() {
                       {slip.payment_method.replace("_", " ")}
                     </td>
                     <td className="py-3 px-4 text-right">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => openVoucherModal(slip)}
-                        className="h-8 gap-1 text-xs text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                        {t("payroll.viewVoucher", "Payslip")}
-                      </Button>
+                      <div className="inline-flex items-center gap-1.5">
+                        {slip.is_paid ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" />
+                            {t("payroll.paid", "Paid")}
+                          </span>
+                        ) : (
+                          run.status !== "locked" && (
+                            <Can perm="payroll.mark_paid">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => openSlipPaymentModal(slip)}
+                                className="h-8 gap-1 text-xs border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300"
+                              >
+                                <Wallet className="h-3.5 w-3.5" />
+                                {t("payroll.makePayment", "Make Payment")}
+                              </Button>
+                            </Can>
+                          )
+                        )}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => openVoucherModal(slip)}
+                          className="h-8 gap-1 text-xs text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          {t("payroll.viewVoucher", "Payslip")}
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -668,6 +734,167 @@ export default function PayrollRunDetailPage() {
         onClose={() => setIsVoucherModalOpen(false)}
         pdfUrl={selectedPayslip ? payrollApi.getPayslipPdfUrl(selectedPayslip.id) : undefined}
       />
+
+      {/* Individual Staff Make Payment Modal */}
+      <Dialog
+        open={Boolean(slipPayTarget)}
+        onOpenChange={(open) => {
+          if (!open) setSlipPayTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Wallet className="h-5 w-5 text-emerald-600" />
+              {t("payroll.makeStaffPayment", "Make Staff Payment")}
+            </DialogTitle>
+          </DialogHeader>
+          {slipPayTarget && (
+            <form onSubmit={(e) => void handleMakeSlipPayment(e)} className="space-y-4 py-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 text-xs">
+                <div>
+                  <span className="text-slate-400 block">{t("common.name", "Staff / Teacher")}</span>
+                  <span className="font-semibold">{slipPayTarget.staff_name_en}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">{t("staff.employeeId", "Employee ID")}</span>
+                  <span className="font-mono font-semibold">{slipPayTarget.staff_employee_id}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">{t("payroll.month", "Month")}</span>
+                  <span className="font-medium">
+                    {MONTH_NAMES_EN[slipPayTarget.month]} {slipPayTarget.year}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">{t("payroll.attendance", "Present / Late / Absent")}</span>
+                  <span className="font-mono">
+                    {slipPayTarget.present_days}P / {slipPayTarget.late_days}L / {slipPayTarget.absent_days}A
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">{t("payroll.paidLeave", "Paid Leave")}</span>
+                  <span className="font-mono">{slipPayTarget.paid_leave_days}d</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">{t("payroll.proxyClasses", "Proxy Bonus")}</span>
+                  <span className="font-mono text-emerald-600">
+                    {slipPayTarget.proxy_count ?? 0} cls (৳{Number(slipPayTarget.proxy_bonus_amount || 0).toFixed(2)})
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <FormField>
+                  <FormLabel>{t("common.date", "Payment Date")}</FormLabel>
+                  <Input
+                    type="date"
+                    value={slipPayDate}
+                    onChange={(e) => setSlipPayDate(e.target.value)}
+                    required
+                  />
+                </FormField>
+                <FormField>
+                  <FormLabel>{t("payroll.paymentMethod", "Payment Method")}</FormLabel>
+                  <select
+                    value={slipPayMethod}
+                    onChange={(e) => setSlipPayMethod(e.target.value)}
+                    className="w-full h-10 px-3 rounded-md border text-sm bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700"
+                  >
+                    <option value="bank_transfer">Bank Transfer</option>
+                    <option value="cash">Cash</option>
+                    <option value="bkash">bKash</option>
+                    <option value="nagad">Nagad</option>
+                    <option value="cheque">Cheque</option>
+                  </select>
+                </FormField>
+                <FormField>
+                  <FormLabel>{t("payroll.penaltyAmount", "Penalty / Deduction (BDT)")}</FormLabel>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={slipPayPenalty}
+                    onChange={(e) => {
+                      const newPen = e.target.value;
+                      setSlipPayPenalty(newPen);
+                      const base =
+                        Number(slipPayTarget.net_payable) +
+                        Number(slipPayTarget.absence_deduction_amount) -
+                        Number(slipPayTarget.bonus_amount);
+                      setSlipPayAmount(
+                        Math.max(0, base + Number(slipPayBonus || 0) - Number(newPen || 0)).toFixed(2)
+                      );
+                    }}
+                  />
+                </FormField>
+                <FormField>
+                  <FormLabel>{t("payroll.bonusAmount", "Bonus (BDT)")}</FormLabel>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={slipPayBonus}
+                    onChange={(e) => {
+                      const newBon = e.target.value;
+                      setSlipPayBonus(newBon);
+                      const base =
+                        Number(slipPayTarget.net_payable) +
+                        Number(slipPayTarget.absence_deduction_amount) -
+                        Number(slipPayTarget.bonus_amount);
+                      setSlipPayAmount(
+                        Math.max(0, base + Number(newBon || 0) - Number(slipPayPenalty || 0)).toFixed(2)
+                      );
+                    }}
+                  />
+                </FormField>
+                <FormField>
+                  <FormLabel>{t("payroll.netPayable", "Payable Amount (BDT)")}</FormLabel>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={slipPayAmount}
+                    onChange={(e) => setSlipPayAmount(e.target.value)}
+                    required
+                  />
+                </FormField>
+                <FormField>
+                  <FormLabel>{t("payroll.paymentRef", "Reference / Voucher #")}</FormLabel>
+                  <Input
+                    value={slipPayRef}
+                    onChange={(e) => setSlipPayRef(e.target.value)}
+                    placeholder="e.g. TXN-2026-01"
+                  />
+                </FormField>
+              </div>
+
+              <FormField>
+                <FormLabel>{t("common.notes", "Notes")}</FormLabel>
+                <Input
+                  value={slipPayNotes}
+                  onChange={(e) => setSlipPayNotes(e.target.value)}
+                  placeholder="Optional payment note"
+                />
+              </FormField>
+
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setSlipPayTarget(null)}>
+                  {t("common.cancel", "Cancel")}
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={isPayingSlip}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  {isPayingSlip ? t("common.processing", "Processing...") : t("payroll.confirmPayment", "Confirm Payment")}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

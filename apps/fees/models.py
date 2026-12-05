@@ -175,6 +175,16 @@ class FeeStructure(TenantOwnedModel, SoftDeleteMixin):
         help_text="Optional academic group (Science, Commerce, Humanities).",
     )
     name = models.CharField(max_length=255, help_text="e.g. Class 9 Science 2026 Regular")
+    late_fee_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Fixed penalty in BDT added when an invoice is unpaid past due date + grace period.",
+    )
+    grace_period_days = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Grace days after due date before fixed penalty applies.",
+    )
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -470,6 +480,18 @@ class Invoice(TenantOwnedModel, SoftDeleteMixin):
         FineRule, on_delete=models.SET_NULL, null=True, blank=True, related_name="invoices"
     )
     fine_evaluated_at = models.DateTimeField(null=True, blank=True)
+    fine_waived_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    fine_waive_reason = models.TextField(blank=True, default="")
+    fine_waived_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="waived_invoice_fines",
+    )
+    fine_waived_at = models.DateTimeField(null=True, blank=True)
     pdf_receipt = models.FileField(upload_to="fees/invoices/%Y/%m/", null=True, blank=True)
     cancellation_reason = models.TextField(blank=True, default="")
 
@@ -608,6 +630,10 @@ class Payment(TenantOwnedModel, SoftDeleteMixin):
     gateway_payload = models.JSONField(
         default=dict, blank=True, help_text="Raw callback/IPN response data."
     )
+    bank_name = models.CharField(max_length=120, blank=True, default="")
+    branch_name = models.CharField(max_length=120, blank=True, default="")
+    bank_receipt_number = models.CharField(max_length=100, blank=True, default="", db_index=True)
+    paid_by_name = models.CharField(max_length=150, blank=True, default="")
     notes = models.TextField(blank=True, default="")
 
     class Meta:

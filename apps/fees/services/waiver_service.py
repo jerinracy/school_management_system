@@ -79,6 +79,21 @@ def approve_student_waiver(
     waiver.approved_by = approver
     waiver.approved_at = timezone.now()
     waiver.save(update_fields=["status", "approved_by", "approved_at", "updated_at"])
+
+    from apps.fees.models import Invoice, InvoiceStatus
+    from apps.fees.services.invoice_service import apply_student_waivers_to_invoice
+
+    for inv in Invoice.objects.filter(
+        student=waiver.student,
+        status__in=[
+            InvoiceStatus.ISSUED,
+            InvoiceStatus.PARTIALLY_PAID,
+            InvoiceStatus.OVERDUE,
+        ],
+        is_deleted=False,
+    ):
+        apply_student_waivers_to_invoice(inv)
+
     return waiver
 
 

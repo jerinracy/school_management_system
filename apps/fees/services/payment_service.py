@@ -50,6 +50,7 @@ review instead of being failed — see ``_detect_amount_mismatch``. The
 adapters should ideally return ``validated_amount`` (and a machine-readable
 reason) on invalid results too; until then the message sniffing stands.
 """
+
 import logging
 import re
 from datetime import date
@@ -126,9 +127,7 @@ def _extract_validated_amount(ver_result: dict[str, Any]) -> Decimal | None:
     return None
 
 
-def _extract_val_id(
-    verification_params: dict[str, Any], ver_result: dict[str, Any]
-) -> str:
+def _extract_val_id(verification_params: dict[str, Any], ver_result: dict[str, Any]) -> str:
     """Return the real gateway ``val_id`` for this verification, or "".
 
     The ``val_id`` comes from the callback params or from the gateway
@@ -369,6 +368,10 @@ def record_counter_payment(
     idempotency_key: str | None = None,
     transaction_id: str = "",
     bank_name: str = "",
+    branch_name: str = "",
+    bank_receipt_number: str = "",
+    paid_by_name: str = "",
+    payment_date: date | None = None,
     cheque_no: str = "",
     cheque_date: date | None = None,
     pos_approval_code: str = "",
@@ -402,8 +405,17 @@ def record_counter_payment(
             )
 
         if not transaction_id:
-            prefix = payment_method.upper()
-            transaction_id = f"{prefix}_{now.strftime('%Y%m%d%H%M%S')}"
+            if bank_receipt_number:
+                transaction_id = bank_receipt_number
+            else:
+                prefix = payment_method.upper()
+                transaction_id = f"{prefix}_{now.strftime('%Y%m%d%H%M%S')}"
+
+        effective_payment_dt = now
+        if payment_date is not None:
+            from datetime import datetime, time
+
+            effective_payment_dt = timezone.make_aware(datetime.combine(payment_date, time.min))
 
         gateway_payload = _build_counter_payload(
             bank_name, cheque_no, cheque_date, pos_approval_code
@@ -418,7 +430,7 @@ def record_counter_payment(
             status=PaymentStatus.SUCCESSFUL,
             transaction_id=transaction_id,
             idempotency_key=idem_key or f"CTR-KEY-{student.id}-{now.timestamp()}",
-            payment_date=now,
+            payment_date=effective_payment_dt,
             # Batch C: counter receipt IS the completion — the server
             # itself records the successful payment, so completed_at is
             # set here. Without it the Batch C accountant counter screen
@@ -428,6 +440,10 @@ def record_counter_payment(
             completed_at=now,
             received_by=receiver,
             gateway_payload=gateway_payload,
+            bank_name=bank_name,
+            branch_name=branch_name,
+            bank_receipt_number=bank_receipt_number,
+            paid_by_name=paid_by_name,
             notes=notes,
         )
 
@@ -673,9 +689,7 @@ def complete_online_payment(
             extra = {
                 "val_id": val_id,
                 "amount_mismatch": True,
-                "validated_amount": (
-                    str(mismatch_amount) if mismatch_amount is not None else None
-                ),
+                "validated_amount": (str(mismatch_amount) if mismatch_amount is not None else None),
                 "expected_amount": str(stored_amount),
                 "needs_manual_review": True,
                 "review_reason": "amount_mismatch",
@@ -738,9 +752,7 @@ def complete_online_payment(
             "val_id": val_id,
             "amount_mismatch": validated_amount is not None,
             "amount_unverified": validated_amount is None,
-            "validated_amount": (
-                str(validated_amount) if validated_amount is not None else None
-            ),
+            "validated_amount": (str(validated_amount) if validated_amount is not None else None),
             "expected_amount": str(stored_amount),
             "needs_manual_review": True,
             "review_reason": (

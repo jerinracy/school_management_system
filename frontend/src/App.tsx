@@ -68,6 +68,7 @@ const GradingScalesPage = lazy(() => import("@/features/results/pages/GradingSca
 const InvoicesListPage = lazy(() => import("@/features/fees/pages/InvoicesListPage"));
 const InvoiceDetailPage = lazy(() => import("@/features/fees/pages/InvoiceDetailPage"));
 const CounterCollectionPage = lazy(() => import("@/features/fees/pages/CounterCollectionPage"));
+const ReceiveStudentPaymentPage = lazy(() => import("@/features/fees/pages/ReceiveStudentPaymentPage"));
 const MoneyReceiptsPage = lazy(() => import("@/features/fees/pages/MoneyReceiptsPage"));
 const FeeStructuresPage = lazy(() => import("@/features/fees/pages/FeeStructuresPage"));
 const WaiversPage = lazy(() => import("@/features/fees/pages/WaiversPage"));
@@ -459,6 +460,14 @@ export function AppRoutes() {
                   element={
                     <ProtectedRoute perm="fees.collect_payment">
                       <CounterCollectionPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/fees/receive-payments"
+                  element={
+                    <ProtectedRoute perm="fees.view_collection">
+                      <ReceiveStudentPaymentPage />
                     </ProtectedRoute>
                   }
                 />

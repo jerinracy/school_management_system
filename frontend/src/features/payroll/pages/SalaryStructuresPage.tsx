@@ -25,9 +25,24 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import {
   payrollApi,
   type CalculationType,
+  type PayrollAttendanceRule,
   type SalaryComponent,
   type SalaryStructure,
 } from "@/features/payroll/api/payrollApi";
+
+const STAFF_TYPE_OPTIONS = [
+  { value: "teacher", label: "Teacher" },
+  { value: "head_teacher", label: "Head Teacher" },
+  { value: "assistant_head", label: "Assistant Head Teacher" },
+  { value: "admin", label: "Administrative Staff" },
+  { value: "accountant", label: "Accountant" },
+  { value: "librarian", label: "Librarian" },
+  { value: "clerk", label: "Clerk / Office Assistant" },
+  { value: "support", label: "Support Staff" },
+  { value: "driver", label: "Driver" },
+  { value: "security", label: "Security" },
+  { value: "other", label: "Other" },
+];
 
 const componentFormSchema = z.object({
   code: z.string().min(2, "Code must be at least 2 characters").max(40),
@@ -63,9 +78,17 @@ interface DeleteTarget {
 export default function SalaryStructuresPage() {
   const { t } = useTranslation();
 
-  const [activeTab, setActiveTab] = useState<"structures" | "components">("structures");
+  const [activeTab, setActiveTab] = useState<"structures" | "components" | "rules">("structures");
   const [components, setComponents] = useState<SalaryComponent[]>([]);
   const [structures, setStructures] = useState<SalaryStructure[]>([]);
+  const [rules, setRules] = useState<PayrollAttendanceRule[]>([]);
+  const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
+  const [editingRule, setEditingRule] = useState<PayrollAttendanceRule | null>(null);
+  const [ruleStaffType, setRuleStaffType] = useState("teacher");
+  const [ruleLateThreshold, setRuleLateThreshold] = useState(3);
+  const [ruleLatePenalty, setRuleLatePenalty] = useState("0.00");
+  const [ruleAbsentPenalty, setRuleAbsentPenalty] = useState("0.00");
+  const [ruleProxyBonus, setRuleProxyBonus] = useState("0.00");
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [isSeeding, setIsSeeding] = useState(false);
@@ -150,12 +173,14 @@ export default function SalaryStructuresPage() {
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [compRes, structRes] = await Promise.all([
+      const [compRes, structRes, rulesRes] = await Promise.all([
         payrollApi.getComponents(),
         payrollApi.getStructures(),
+        payrollApi.getAttendanceRules(),
       ]);
       setComponents(compRes.results || []);
       setStructures(structRes.results || []);
+      setRules(rulesRes.results || []);
     } catch {
       setNotification({ type: "error", message: t("payroll.loadFailed", "Failed to load salary configuration.") });
     } finally {
@@ -477,6 +502,18 @@ export default function SalaryStructuresPage() {
         >
           <Tag className="h-4 w-4" />
           {t("payroll.componentsTab", "Earnings & Deductions Components")} ({components.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("rules")}
+          className={`py-2 px-4 border-b-2 font-medium text-sm flex items-center gap-2 ${
+            activeTab === "rules"
+              ? "border-emerald-600 text-emerald-600 dark:text-emerald-400"
+              : "border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+          }`}
+        >
+          <DollarSign className="h-4 w-4" />
+          {t("payroll.attendanceRulesTab", "Attendance & Proxy Rules")} ({rules.length})
         </button>
       </div>
 
@@ -1240,6 +1277,219 @@ export default function SalaryStructuresPage() {
                 : t("common.delete", "Delete")}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {/* Tab 3: Attendance & Proxy Rules */}
+      {activeTab === "rules" && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <p className="text-xs text-slate-500">
+              {t(
+                "payroll.attendanceRulesDesc",
+                "Configure free late allowance, late/absent penalty amounts, and proxy class bonus per staff role."
+              )}
+            </p>
+            <Button
+              size="sm"
+              onClick={() => {
+                setEditingRule(null);
+                setRuleStaffType("teacher");
+                setRuleLateThreshold(3);
+                setRuleLatePenalty("0.00");
+                setRuleAbsentPenalty("0.00");
+                setRuleProxyBonus("0.00");
+                setIsRuleModalOpen(true);
+              }}
+              className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+            >
+              <Plus className="h-4 w-4" />
+              {t("payroll.addRule", "Add Role Rule")}
+            </Button>
+          </div>
+
+          <div className="border rounded-xl bg-white dark:bg-slate-900 overflow-hidden shadow-sm">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 dark:bg-slate-800/60 border-b text-xs font-semibold uppercase text-slate-500">
+                <tr>
+                  <th className="py-3 px-4">{t("staff.role", "Role / Staff Type")}</th>
+                  <th className="py-3 px-4">{t("payroll.lateThreshold", "Late Threshold")}</th>
+                  <th className="py-3 px-4 text-right">{t("payroll.latePenalty", "Late Penalty (BDT)")}</th>
+                  <th className="py-3 px-4 text-right">{t("payroll.absentPenalty", "Absent Penalty (BDT)")}</th>
+                  <th className="py-3 px-4 text-right">{t("payroll.proxyBonus", "Proxy Bonus (BDT)")}</th>
+                  <th className="py-3 px-4 text-right">{t("common.actions", "Actions")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {rules.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-slate-500 text-xs">
+                      {t("payroll.noAttendanceRules", "No role attendance/proxy rules configured yet.")}
+                    </td>
+                  </tr>
+                ) : (
+                  rules.map((rule) => (
+                    <tr key={rule.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                      <td className="py-3 px-4 font-semibold">{rule.staff_type_display || rule.staff_type}</td>
+                      <td className="py-3 px-4 text-xs">
+                        {rule.late_threshold} lates = 1 penalty ({Math.max(0, rule.late_threshold - 1)} free)
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono">
+                        {Number(rule.late_penalty_amount) > 0
+                          ? `৳${Number(rule.late_penalty_amount).toFixed(2)}`
+                          : "1 day salary"}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono">
+                        {Number(rule.absent_penalty_amount) > 0
+                          ? `৳${Number(rule.absent_penalty_amount).toFixed(2)}`
+                          : "1 day salary"}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-emerald-600">
+                        ৳{Number(rule.proxy_bonus_amount).toFixed(2)} / proxy
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setEditingRule(rule);
+                              setRuleStaffType(rule.staff_type);
+                              setRuleLateThreshold(rule.late_threshold);
+                              setRuleLatePenalty(String(rule.late_penalty_amount));
+                              setRuleAbsentPenalty(String(rule.absent_penalty_amount));
+                              setRuleProxyBonus(String(rule.proxy_bonus_amount));
+                              setIsRuleModalOpen(true);
+                            }}
+                            className="h-7 px-2 text-xs"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              void payrollApi.deleteAttendanceRule(rule.id).then(() => fetchData());
+                            }}
+                            className="h-7 px-2 text-xs text-rose-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Rule Modal */}
+      <Dialog open={isRuleModalOpen} onOpenChange={setIsRuleModalOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {editingRule
+                ? t("payroll.editAttendanceRule", "Edit Role Attendance & Proxy Rule")
+                : t("payroll.addAttendanceRule", "Add Role Attendance & Proxy Rule")}
+            </DialogTitle>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void (async () => {
+                try {
+                  const payload = {
+                    staff_type: ruleStaffType,
+                    late_threshold: ruleLateThreshold,
+                    late_penalty_amount: ruleLatePenalty || "0.00",
+                    absent_penalty_amount: ruleAbsentPenalty || "0.00",
+                    proxy_bonus_amount: ruleProxyBonus || "0.00",
+                  };
+                  if (editingRule) {
+                    await payrollApi.updateAttendanceRule(editingRule.id, payload);
+                  } else {
+                    await payrollApi.createAttendanceRule(payload);
+                  }
+                  setIsRuleModalOpen(false);
+                  void fetchData();
+                } catch (err: unknown) {
+                  setNotification({
+                    type: "error",
+                    message: err instanceof Error ? err.message : "Failed to save rule",
+                  });
+                }
+              })();
+            }}
+            className="space-y-3 py-2"
+          >
+            <FormField>
+              <FormLabel>{t("staff.role", "Role / Staff Type")}</FormLabel>
+              <select
+                value={ruleStaffType}
+                onChange={(e) => setRuleStaffType(e.target.value)}
+                disabled={Boolean(editingRule)}
+                className="w-full h-10 px-3 rounded-md border text-sm bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700"
+              >
+                {STAFF_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </FormField>
+            <FormField>
+              <FormLabel>{t("payroll.lateThreshold", "Late Days per Penalty (e.g. 3 = 2 free lates)")}</FormLabel>
+              <Input
+                type="number"
+                min={1}
+                max={31}
+                value={ruleLateThreshold}
+                onChange={(e) => setRuleLateThreshold(Number(e.target.value) || 3)}
+              />
+            </FormField>
+            <div className="grid grid-cols-2 gap-3">
+              <FormField>
+                <FormLabel>{t("payroll.latePenalty", "Late Penalty (0 = 1d pay)")}</FormLabel>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={ruleLatePenalty}
+                  onChange={(e) => setRuleLatePenalty(e.target.value)}
+                />
+              </FormField>
+              <FormField>
+                <FormLabel>{t("payroll.absentPenalty", "Absent Penalty (0 = 1d pay)")}</FormLabel>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={ruleAbsentPenalty}
+                  onChange={(e) => setRuleAbsentPenalty(e.target.value)}
+                />
+              </FormField>
+            </div>
+            <FormField>
+              <FormLabel>{t("payroll.proxyBonus", "Proxy Class Bonus (BDT per class)")}</FormLabel>
+              <Input
+                type="number"
+                step="0.01"
+                min="0"
+                value={ruleProxyBonus}
+                onChange={(e) => setRuleProxyBonus(e.target.value)}
+              />
+            </FormField>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setIsRuleModalOpen(false)}>
+                {t("common.cancel", "Cancel")}
+              </Button>
+              <Button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white">
+                {t("common.save", "Save Rule")}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
     </div>

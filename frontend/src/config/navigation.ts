@@ -153,6 +153,7 @@ export const SIDEBAR_NAV_ITEMS: NavItemConfig[] = [
       { id: "fees-invoices", to: "/fees/invoices", labelKey: "nav.invoicesList", permission: "fees.view" },
       // Batch C: `fees.change` is deleted; counter collection is `fees.collect_payment`.
       { id: "fees-collect", to: "/fees/collect", labelKey: "nav.counterCollect", permission: "fees.collect_payment" },
+      { id: "fees-receive-payments", to: "/fees/receive-payments", labelKey: "nav.receiveStudentPayment", permission: "fees.view_collection" },
       { id: "fees-receipts", to: "/fees/receipts", labelKey: "nav.moneyReceipts", permission: "fees.view" },
       { id: "fees-structures", to: "/fees/structures", labelKey: "nav.feeStructures", permission: "fees.view" },
       { id: "fees-waivers", to: "/fees/waivers", labelKey: "nav.waivers", permission: "fees.view" },

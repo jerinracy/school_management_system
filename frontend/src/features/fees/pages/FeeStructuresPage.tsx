@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   XCircle,
   FileSpreadsheet,
+  Pencil,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,6 +46,11 @@ export default function FeeStructuresPage() {
   const [isStructureModalOpen, setIsStructureModalOpen] = useState(false);
   const [isItemModalOpen, setIsItemModalOpen] = useState(false);
   const [selectedStructureId, setSelectedStructureId] = useState<string | null>(null);
+  const [editingPenaltyStructure, setEditingPenaltyStructure] = useState<FeeStructure | null>(null);
+  const [editingStructure, setEditingStructure] = useState<FeeStructure | null>(null);
+  const [editingHead, setEditingHead] = useState<FeeHead | null>(null);
+  const [penaltyAmount, setPenaltyAmount] = useState("0.00");
+  const [penaltyGraceDays, setPenaltyGraceDays] = useState(0);
 
   // Forms
   const headForm = useForm<FeeHeadFormData>({
@@ -68,6 +74,8 @@ export default function FeeStructuresPage() {
       session: "",
       class_level: "",
       name: "",
+      late_fee_amount: "0.00",
+      grace_period_days: 0,
       is_active: true,
     },
   });
@@ -113,8 +121,13 @@ export default function FeeStructuresPage() {
 
   const handleCreateHead = async (data: FeeHeadFormData) => {
     try {
-      await feesApi.createFeeHead(data);
+      if (editingHead) {
+        await feesApi.updateFeeHead(editingHead.id, data);
+      } else {
+        await feesApi.createFeeHead(data);
+      }
       setIsHeadModalOpen(false);
+      setEditingHead(null);
       headForm.reset();
       void fetchData();
     } catch {
@@ -124,9 +137,34 @@ export default function FeeStructuresPage() {
 
   const handleCreateStructure = async (data: FeeStructureFormData) => {
     try {
-      await feesApi.createFeeStructure(data);
+      const payload = {
+        ...data,
+        late_fee_amount: data.late_fee_amount || "0.00",
+        grace_period_days: data.grace_period_days ?? 0,
+      };
+      if (editingStructure) {
+        await feesApi.updateFeeStructure(editingStructure.id, payload);
+      } else {
+        await feesApi.createFeeStructure(payload);
+      }
       setIsStructureModalOpen(false);
+      setEditingStructure(null);
       structureForm.reset();
+      void fetchData();
+    } catch {
+      // error handled
+    }
+  };
+
+  const handleSavePenalty = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPenaltyStructure) return;
+    try {
+      await feesApi.updateFeeStructure(editingPenaltyStructure.id, {
+        late_fee_amount: penaltyAmount || "0.00",
+        grace_period_days: penaltyGraceDays,
+      });
+      setEditingPenaltyStructure(null);
       void fetchData();
     } catch {
       // error handled
@@ -166,12 +204,43 @@ export default function FeeStructuresPage() {
 
         <div className="flex items-center gap-2">
           {activeTab === "structures" ? (
-            <Button onClick={() => setIsStructureModalOpen(true)} className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white">
+            <Button
+              onClick={() => {
+                setEditingStructure(null);
+                structureForm.reset({
+                  session: "",
+                  class_level: "",
+                  name: "",
+                  late_fee_amount: "0.00",
+                  grace_period_days: 0,
+                  is_active: true,
+                });
+                setIsStructureModalOpen(true);
+              }}
+              className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white"
+            >
               <Plus className="h-4 w-4" />
               {t("fees.createStructure", "New Fee Structure")}
             </Button>
           ) : (
-            <Button onClick={() => setIsHeadModalOpen(true)} className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white">
+            <Button
+              onClick={() => {
+                setEditingHead(null);
+                headForm.reset({
+                  code: "",
+                  name_en: "",
+                  name_bn: "",
+                  fee_type: "tuition",
+                  recurrence: "monthly",
+                  is_optional: false,
+                  is_refundable: false,
+                  is_active: true,
+                  description: "",
+                });
+                setIsHeadModalOpen(true);
+              }}
+              className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white"
+            >
               <Plus className="h-4 w-4" />
               {t("fees.createHead", "New Fee Head")}
             </Button>
@@ -246,15 +315,38 @@ export default function FeeStructuresPage() {
                             {st.class_level_name} | {st.session_name}
                           </span>
                         </div>
-                        <span
-                          className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                            st.is_active
-                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-400"
-                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                          }`}
-                        >
-                          {st.is_active ? t("common.active", "Active") : t("common.inactive", "Inactive")}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                              st.is_active
+                                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-400"
+                                : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                            }`}
+                          >
+                            {st.is_active ? t("common.active", "Active") : t("common.inactive", "Inactive")}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setEditingStructure(st);
+                              structureForm.reset({
+                                session: st.session,
+                                class_level: st.class_level,
+                                name: st.name,
+                                late_fee_amount: String(st.late_fee_amount || "0.00"),
+                                grace_period_days: st.grace_period_days ?? 0,
+                                is_active: st.is_active,
+                              });
+                              setIsStructureModalOpen(true);
+                            }}
+                            className="h-7 w-7 p-0 text-slate-500 hover:text-emerald-700"
+                            title={t("common.edit", "Edit Structure")}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
                       </div>
 
                       {/* Items List */}
@@ -283,19 +375,36 @@ export default function FeeStructuresPage() {
                         <span className="text-sm font-bold font-mono text-emerald-600 dark:text-emerald-400">
                           ৳{totalAnnual.toFixed(2)}
                         </span>
+                        <span className="text-[11px] text-amber-600 dark:text-amber-400 block mt-0.5">
+                          {t("fees.overduePenalty", "Overdue Penalty")}: ৳{Number(st.late_fee_amount || 0).toFixed(2)} ({st.grace_period_days ?? 0}d grace)
+                        </span>
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setSelectedStructureId(st.id);
-                          setIsItemModalOpen(true);
-                        }}
-                        className="text-xs h-8"
-                      >
-                        <Plus className="h-3.5 w-3.5 mr-1" />
-                        {t("fees.addItem", "Add Item")}
-                      </Button>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setEditingPenaltyStructure(st);
+                            setPenaltyAmount(String(st.late_fee_amount || "0.00"));
+                            setPenaltyGraceDays(st.grace_period_days ?? 0);
+                          }}
+                          className="text-xs h-8 text-amber-600 hover:text-amber-700"
+                        >
+                          {t("fees.configurePenalty", "Penalty")}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setSelectedStructureId(st.id);
+                            setIsItemModalOpen(true);
+                          }}
+                          className="text-xs h-8"
+                        >
+                          <Plus className="h-3.5 w-3.5 mr-1" />
+                          {t("fees.addItem", "Add Item")}
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -319,6 +428,7 @@ export default function FeeStructuresPage() {
                   <th className="py-3 px-4">{t("fees.recurrence", "Recurrence")}</th>
                   <th className="py-3 px-4 text-center">{t("fees.optional", "Optional")}</th>
                   <th className="py-3 px-4 text-center">{t("common.status", "Status")}</th>
+                  <th className="py-3 px-4 text-right">{t("common.actions", "Actions")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -347,6 +457,32 @@ export default function FeeStructuresPage() {
                         {h.is_active ? t("common.active", "Active") : t("common.inactive", "Inactive")}
                       </span>
                     </td>
+                    <td className="py-3 px-4 text-right">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setEditingHead(h);
+                          headForm.reset({
+                            code: h.code,
+                            name_en: h.name_en,
+                            name_bn: h.name_bn,
+                            fee_type: h.fee_type,
+                            recurrence: h.recurrence,
+                            is_optional: h.is_optional,
+                            is_refundable: h.is_refundable,
+                            is_active: h.is_active,
+                            description: h.description || "",
+                          });
+                          setIsHeadModalOpen(true);
+                        }}
+                        className="h-7 px-2 text-xs text-slate-600 hover:text-emerald-700"
+                      >
+                        <Pencil className="h-3.5 w-3.5 mr-1" />
+                        {t("common.edit", "Edit")}
+                      </Button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -355,11 +491,19 @@ export default function FeeStructuresPage() {
         </div>
       )}
 
-      {/* Modal 1: Create Fee Head */}
-      <Dialog open={isHeadModalOpen} onOpenChange={setIsHeadModalOpen}>
+      {/* Modal 1: Create / Edit Fee Head */}
+      <Dialog
+        open={isHeadModalOpen}
+        onOpenChange={(open) => {
+          setIsHeadModalOpen(open);
+          if (!open) setEditingHead(null);
+        }}
+      >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>{t("fees.createHead", "Create Fee Head")}</DialogTitle>
+            <DialogTitle>
+              {editingHead ? t("fees.editHead", "Edit Fee Head") : t("fees.createHead", "Create Fee Head")}
+            </DialogTitle>
           </DialogHeader>
           <form onSubmit={(e) => { void headForm.handleSubmit(handleCreateHead)(e); }} className="space-y-4 py-2">
             <div className="grid grid-cols-2 gap-3">
@@ -423,11 +567,21 @@ export default function FeeStructuresPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Modal 2: Create Fee Structure */}
-      <Dialog open={isStructureModalOpen} onOpenChange={setIsStructureModalOpen}>
+      {/* Modal 2: Create / Edit Fee Structure */}
+      <Dialog
+        open={isStructureModalOpen}
+        onOpenChange={(open) => {
+          setIsStructureModalOpen(open);
+          if (!open) setEditingStructure(null);
+        }}
+      >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>{t("fees.createStructure", "Create Fee Structure")}</DialogTitle>
+            <DialogTitle>
+              {editingStructure
+                ? t("fees.editStructure", "Edit Fee Structure")
+                : t("fees.createStructure", "Create Fee Structure")}
+            </DialogTitle>
           </DialogHeader>
           <form onSubmit={(e) => { void structureForm.handleSubmit(handleCreateStructure)(e); }} className="space-y-4 py-2">
             <FormField>
@@ -468,12 +622,34 @@ export default function FeeStructuresPage() {
               <FormMessage>{structureForm.formState.errors.class_level?.message}</FormMessage>
             </FormField>
 
+            <div className="grid grid-cols-2 gap-3">
+              <FormField>
+                <FormLabel>{t("fees.overduePenaltyAmount", "Overdue Penalty (BDT)")}</FormLabel>
+                <Input
+                  {...structureForm.register("late_fee_amount")}
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="0.00"
+                />
+              </FormField>
+              <FormField>
+                <FormLabel>{t("fees.gracePeriodDays", "Grace Period (Days)")}</FormLabel>
+                <Input
+                  {...structureForm.register("grace_period_days", { valueAsNumber: true })}
+                  type="number"
+                  min={0}
+                  max={90}
+                />
+              </FormField>
+            </div>
+
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setIsStructureModalOpen(false)}>
                 {t("common.cancel", "Cancel")}
               </Button>
               <Button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white">
-                {t("common.create", "Create Structure")}
+                {editingStructure ? t("common.save", "Save Changes") : t("common.create", "Create Structure")}
               </Button>
             </DialogFooter>
           </form>
@@ -522,6 +698,57 @@ export default function FeeStructuresPage() {
               </Button>
               <Button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white">
                 {t("common.add", "Add Item")}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+      {/* Modal 4: Configure Overdue Penalty */}
+      <Dialog
+        open={Boolean(editingPenaltyStructure)}
+        onOpenChange={(open) => {
+          if (!open) setEditingPenaltyStructure(null);
+        }}
+      >
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>{t("fees.configureOverduePenalty", "Configure Overdue Penalty")}</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleSavePenalty(e)} className="space-y-4 py-2">
+            <div className="text-xs text-slate-500">
+              {editingPenaltyStructure?.name} ({editingPenaltyStructure?.class_level_name})
+            </div>
+            <FormField>
+              <FormLabel>{t("fees.overduePenaltyAmount", "Fixed Penalty Amount (BDT)")}</FormLabel>
+              <Input
+                type="number"
+                step="0.01"
+                min="0"
+                value={penaltyAmount}
+                onChange={(e) => setPenaltyAmount(e.target.value)}
+                required
+              />
+            </FormField>
+            <FormField>
+              <FormLabel>{t("fees.gracePeriodDays", "Grace Period (Days after Due Date)")}</FormLabel>
+              <Input
+                type="number"
+                min={0}
+                max={90}
+                value={penaltyGraceDays}
+                onChange={(e) => setPenaltyGraceDays(Number(e.target.value) || 0)}
+              />
+            </FormField>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setEditingPenaltyStructure(null)}
+              >
+                {t("common.cancel", "Cancel")}
+              </Button>
+              <Button type="submit" className="bg-amber-600 hover:bg-amber-700 text-white">
+                {t("common.save", "Save Penalty")}
               </Button>
             </DialogFooter>
           </form>

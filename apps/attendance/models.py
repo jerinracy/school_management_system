@@ -339,6 +339,7 @@ class DailyAttendance(TenantOwnedModel, SoftDeleteMixin):
     )
     policy_version = models.PositiveIntegerField(default=1)
     is_overridden = models.BooleanField(default=False)
+    late_overridden = models.BooleanField(default=False)
     override_reason = models.TextField(blank=True)
     overridden_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -347,6 +348,7 @@ class DailyAttendance(TenantOwnedModel, SoftDeleteMixin):
         on_delete=models.SET_NULL,
         related_name="attendance_overrides",
     )
+    overridden_at = models.DateTimeField(null=True, blank=True)
     remarks = models.TextField(blank=True)
 
     class Meta:

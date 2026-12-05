@@ -34,6 +34,8 @@ export interface FeeStructure {
   class_level_name: string;
   group?: string | null;
   name: string;
+  late_fee_amount?: string;
+  grace_period_days?: number;
   is_active: boolean;
   items: FeeStructureItem[];
   created_at: string;
@@ -58,6 +60,9 @@ export interface InvoiceItem {
   student: string;
   student_code: string;
   student_name: string;
+  roll_number?: string;
+  class_name?: string;
+  section_name?: string;
   session: string;
   session_name: string;
   invoice_type: "monthly" | "term" | "annual" | "admission" | "custom";
@@ -67,6 +72,8 @@ export interface InvoiceItem {
   subtotal_amount: string;
   waiver_amount: string;
   fine_amount: string;
+  fine_waived_amount?: string;
+  fine_waive_reason?: string;
   total_payable: string;
   paid_amount: string;
   due_amount: string;
@@ -109,17 +116,28 @@ export interface MoneyReceiptItem {
 export interface PaymentItem {
   id: string;
   student: string;
+  student_code?: string;
   student_name_en: string;
+  roll_number?: string;
+  class_name?: string;
+  section_name?: string;
   invoice?: string | null;
   invoice_number?: string | null;
-  payment_method: "cash" | "bkash" | "nagad" | "rocket" | "bank" | "card" | "sslcommerz";
+  billing_month?: number | null;
+  billing_year?: number | null;
+  payment_method: "cash" | "bkash" | "nagad" | "rocket" | "bank" | "card" | "sslcommerz" | "aamarpay";
+  display_channel?: string;
   amount: string;
-  status: "pending" | "completed" | "failed" | "refunded";
+  status: "initiated" | "pending" | "successful" | "completed" | "failed" | "cancelled" | "refunded";
   transaction_id?: string;
   payment_date: string;
   received_by_name?: string | null;
-  receipt_number?: string | null;
+  bank_name?: string;
+  branch_name?: string;
+  bank_receipt_number?: string;
+  paid_by_name?: string;
   notes?: string;
+  receipt_number?: string | null;
   created_at: string;
 }
 
@@ -176,6 +194,18 @@ export const feesApi = {
     return checkResponse(res);
   },
 
+  async updateFeeHead(id: string, payload: Partial<FeeHead>) {
+    const patchFn = apiClient.PATCH as (
+      path: string,
+      init: { params: { path: { id: string } }; body: Record<string, unknown> }
+    ) => Promise<{ data?: FeeHead; error?: unknown }>;
+    const res = await patchFn("/api/v1/fees/heads/{id}/", {
+      params: { path: { id } },
+      body: payload,
+    });
+    return checkResponse(res as never);
+  },
+
   // Fee Structures
   async getFeeStructures(params?: { session?: string; class_level?: string; is_active?: boolean; page?: number }) {
     const res = await apiClient.GET("/api/v1/fees/structures/", {
@@ -195,6 +225,8 @@ export const feesApi = {
     session: string;
     class_level: string;
     name: string;
+    late_fee_amount?: string;
+    grace_period_days?: number;
     group?: string | null;
     is_active?: boolean;
   }) {
@@ -202,6 +234,28 @@ export const feesApi = {
       body: payload as never,
     });
     return checkResponse(res);
+  },
+
+  async updateFeeStructure(
+    id: string,
+    payload: {
+      session?: string;
+      class_level?: string;
+      name?: string;
+      late_fee_amount?: string;
+      grace_period_days?: number;
+      is_active?: boolean;
+    }
+  ) {
+    const patchFn = apiClient.PATCH as (
+      path: string,
+      init: { params: { path: { id: string } }; body: Record<string, unknown> }
+    ) => Promise<{ data?: FeeStructure; error?: unknown }>;
+    const res = await patchFn("/api/v1/fees/structures/{id}/", {
+      params: { path: { id } },
+      body: payload,
+    });
+    return checkResponse(res as never);
   },
 
   async addStructureItem(structureId: string, item: {
@@ -223,6 +277,11 @@ export const feesApi = {
     session?: string;
     status?: string;
     invoice_type?: string;
+    billing_month?: number;
+    billing_year?: number;
+    class_level?: string;
+    section?: string;
+    auto_sync?: boolean;
     search?: string;
     page?: number;
   }) {
@@ -284,12 +343,35 @@ export const feesApi = {
     return checkResponse(res);
   },
 
+  async syncOverdueAndArrears(payload?: { billing_month?: number; billing_year?: number }) {
+    const postFn = apiClient.POST as (
+      path: string,
+      init: { body: Record<string, unknown> }
+    ) => Promise<{ data?: { fines_updated: number; arrears_rolled: number }; error?: unknown }>;
+    const res = await postFn("/api/v1/fees/invoices/sync-overdue-and-arrears/", {
+      body: payload ?? {},
+    });
+    return checkResponse(res as never);
+  },
+
   async cancelInvoice(id: string, reason: string) {
     const res = await apiClient.POST("/api/v1/fees/invoices/{id}/cancel/", {
       params: { path: { id } },
       body: { reason } as never,
     });
     return checkResponse(res);
+  },
+
+  async waiveFine(id: string, reason: string) {
+    const postFn = apiClient.POST as (
+      path: string,
+      init: { params: { path: { id: string } }; body: { reason: string } }
+    ) => Promise<{ data?: InvoiceItem; error?: unknown }>;
+    const res = await postFn("/api/v1/fees/invoices/{id}/waive-fine/", {
+      params: { path: { id } },
+      body: { reason },
+    });
+    return checkResponse(res as never);
   },
 
   // Counter Collection & Payments
@@ -299,6 +381,10 @@ export const feesApi = {
     amount: string | number;
     payment_method: string;
     bank_name?: string;
+    branch_name?: string;
+    bank_receipt_number?: string;
+    paid_by_name?: string;
+    payment_date?: string | null;
     cheque_no?: string;
     pos_approval_code?: string;
     notes?: string;
@@ -309,7 +395,15 @@ export const feesApi = {
     return checkResponse(res);
   },
 
-  async getPayments(params?: { student?: string; payment_method?: string; status?: string; page?: number }) {
+  async getPayments(params?: {
+    student?: string;
+    invoice?: string;
+    payment_method?: string;
+    channel?: string;
+    search?: string;
+    status?: string;
+    page?: number;
+  }) {
     const res = await apiClient.GET("/api/v1/fees/payments/", {
       params: { query: params as never },
     });

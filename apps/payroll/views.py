@@ -17,8 +17,13 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 
 from apps.accounts.models import User
+from apps.accounts.money_actions import (
+    record_money_action,
+    validate_money_action_request,
+)
 from apps.core.mixins import TenantScopedMixin, get_request_institution
 from apps.payroll.models import (
+    PayrollAttendanceRule,
     PayrollRun,
     Payslip,
     SalaryComponent,
@@ -27,10 +32,6 @@ from apps.payroll.models import (
     StaffLoan,
     StaffSalaryOverride,
     StaffSalaryProfile,
-)
-from apps.accounts.money_actions import (
-    record_money_action,
-    validate_money_action_request,
 )
 from apps.payroll.permissions import (
     CanApprovePayroll,
@@ -44,7 +45,9 @@ from apps.payroll.serializers import (
     ApplyBonusSerializer,
     GeneratePayrollRunSerializer,
     MarkPaidSerializer,
+    PayrollAttendanceRuleSerializer,
     PayrollRunSerializer,
+    PayslipMakePaymentSerializer,
     PayslipSerializer,
     PostAccountingSerializer,
     SalaryComponentSerializer,
@@ -68,6 +71,7 @@ from apps.payroll.services import (
     seed_default_salary_components,
     seed_default_salary_structures,
 )
+from apps.payroll.services.payroll_run_service import make_payslip_payment
 from apps.staff.models import Staff, StaffStatus
 
 
@@ -446,8 +450,11 @@ class PayrollRunViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
         record_money_action(
-            request=request, action="approve", module="payroll",
-            target_model="PayrollRun", target_id=payroll_run.id,
+            request=request,
+            action="approve",
+            module="payroll",
+            target_model="PayrollRun",
+            target_id=payroll_run.id,
             target_repr=str(payroll_run),
             reason=reason,
         )
@@ -478,8 +485,11 @@ class PayrollRunViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
         record_money_action(
-            request=request, action="update", module="payroll",
-            target_model="PayrollRun", target_id=payroll_run.id,
+            request=request,
+            action="update",
+            module="payroll",
+            target_model="PayrollRun",
+            target_id=payroll_run.id,
             target_repr=str(payroll_run),
             reason=reason,
         )
@@ -637,3 +647,62 @@ class PayslipViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
         response = HttpResponse(pdf_bytes, content_type="application/pdf")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         return response
+
+    @extend_schema(
+        summary="Make payment for an individual payslip",
+        tags=["Payroll - Payslips"],
+        request=PayslipMakePaymentSerializer,
+        responses={200: PayslipSerializer},
+    )
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="make-payment",
+        permission_classes=[IsAuthenticated, CanMarkPayrollPaid],
+    )
+    def make_payment(self, request: Request, pk: Any = None) -> Response:
+        payslip = self.get_object()
+        serializer = PayslipMakePaymentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        reason = validate_money_action_request(request)
+        user = request.user
+        assert isinstance(user, User)
+        d = serializer.validated_data
+        try:
+            updated = make_payslip_payment(
+                payslip=payslip,
+                user=user,
+                amount=d.get("amount"),
+                penalty_amount=d.get("penalty_amount"),
+                bonus_amount=d.get("bonus_amount"),
+                payment_method=d.get("payment_method"),
+                payment_reference=d.get("payment_reference", ""),
+                payment_date=d.get("payment_date"),
+                notes=d.get("notes", "") or reason,
+            )
+        except DjangoValidationError as exc:
+            _raise_drf_validation(exc)
+        record_money_action(
+            request=request,
+            action="payment",
+            module="payroll",
+            target_model="Payslip",
+            target_id=updated.id,
+            target_repr=str(updated),
+            reason=reason,
+        )
+        return Response(PayslipSerializer(updated).data, status=status.HTTP_200_OK)
+
+
+class PayrollAttendanceRuleViewSet(TenantScopedMixin, viewsets.ModelViewSet):
+    """Role/staff-type configurable attendance penalty and proxy bonus rules."""
+
+    queryset = PayrollAttendanceRule.objects.filter(is_deleted=False).order_by("staff_type")
+    serializer_class = PayrollAttendanceRuleSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ["staff_type"]
+
+    def get_permissions(self) -> list[Any]:
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated(), CanViewPayroll()]
+        return [IsAuthenticated(), CanManagePayroll()]

@@ -129,6 +129,8 @@ export interface Payslip {
   staff_employee_id: string;
   staff_name_en: string;
   staff_name_bn: string;
+  staff_type?: string;
+  staff_type_display?: string;
   working_days: number;
   present_days: string;
   late_days: number;
@@ -137,8 +139,10 @@ export interface Payslip {
   unpaid_leave_days: string;
   absent_days: string;
   overtime_hours: string;
+  proxy_count?: number;
   basic_salary: string;
   overtime_amount: string;
+  proxy_bonus_amount?: string;
   bonus_amount: string;
   gross_earnings: string;
   absence_deduction_amount: string;
@@ -150,9 +154,23 @@ export interface Payslip {
   payment_method: PaymentMethod;
   is_paid: boolean;
   paid_at: string | null;
+  paid_amount?: string;
   payment_reference: string;
   notes: string;
   lines: PayslipLine[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PayrollAttendanceRule {
+  id: string;
+  institution: string;
+  staff_type: string;
+  staff_type_display: string;
+  late_threshold: number;
+  late_penalty_amount: string;
+  absent_penalty_amount: string;
+  proxy_bonus_amount: string;
   created_at: string;
   updated_at: string;
 }
@@ -477,5 +495,86 @@ export const payrollApi = {
 
   getPayslipPdfUrl(id: string): string {
     return `/api/v1/payroll/payslips/${id}/pdf/`;
+  },
+
+  async makePayslipPayment(
+    id: string,
+    payload: {
+      amount?: string;
+      penalty_amount?: string;
+      bonus_amount?: string;
+      payment_method?: string;
+      payment_reference?: string;
+      payment_date?: string;
+      notes?: string;
+    }
+  ): Promise<Payslip> {
+    const postFn = apiClient.POST as (
+      path: string,
+      init: { params: { path: { id: string } }; body: Record<string, unknown> }
+    ) => Promise<{ data?: Payslip; error?: unknown; response: Response }>;
+    const res = await postFn("/api/v1/payroll/payslips/{id}/make-payment/", {
+      params: { path: { id } },
+      body: payload,
+    });
+    return checkResponse<Payslip>(res);
+  },
+
+  // --- Attendance & Proxy Rules ---
+  async getAttendanceRules(): Promise<PaginatedResult<PayrollAttendanceRule>> {
+    const getFn = apiClient.GET as (
+      path: string
+    ) => Promise<{ data?: PaginatedResult<PayrollAttendanceRule>; error?: unknown; response: Response }>;
+    const res = await getFn("/api/v1/payroll/attendance-rules/");
+    return checkResponse<PaginatedResult<PayrollAttendanceRule>>(res);
+  },
+
+  async createAttendanceRule(payload: {
+    staff_type: string;
+    late_threshold: number;
+    late_penalty_amount: string;
+    absent_penalty_amount: string;
+    proxy_bonus_amount: string;
+  }): Promise<PayrollAttendanceRule> {
+    const postFn = apiClient.POST as (
+      path: string,
+      init: { body: Record<string, unknown> }
+    ) => Promise<{ data?: PayrollAttendanceRule; error?: unknown; response: Response }>;
+    const res = await postFn("/api/v1/payroll/attendance-rules/", { body: payload });
+    return checkResponse<PayrollAttendanceRule>(res);
+  },
+
+  async updateAttendanceRule(
+    id: string,
+    payload: {
+      staff_type?: string;
+      late_threshold?: number;
+      late_penalty_amount?: string;
+      absent_penalty_amount?: string;
+      proxy_bonus_amount?: string;
+    }
+  ): Promise<PayrollAttendanceRule> {
+    const patchFn = apiClient.PATCH as (
+      path: string,
+      init: { params: { path: { id: string } }; body: Record<string, unknown> }
+    ) => Promise<{ data?: PayrollAttendanceRule; error?: unknown; response: Response }>;
+    const res = await patchFn("/api/v1/payroll/attendance-rules/{id}/", {
+      params: { path: { id } },
+      body: payload,
+    });
+    return checkResponse<PayrollAttendanceRule>(res);
+  },
+
+  async deleteAttendanceRule(id: string): Promise<void> {
+    const delFn = apiClient.DELETE as (
+      path: string,
+      init: { params: { path: { id: string } } }
+    ) => Promise<{ error?: unknown; response: Response }>;
+    const res = await delFn("/api/v1/payroll/attendance-rules/{id}/", {
+      params: { path: { id } },
+    });
+    if (!res.response.ok) {
+      throw new Error("Failed to delete attendance rule");
+    }
   },
 };

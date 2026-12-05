@@ -1,5 +1,6 @@
 """Invoice creation, bulk generation, deduplication, and lifecycle management."""
 
+import calendar
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -7,19 +8,24 @@ from uuid import UUID
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.academics.models import ClassLevel
 from apps.fees.models import (
     FeeHead,
     FeeStructure,
+    FeeType,
     FineRule,
+    FineType,
     Invoice,
     InvoiceLine,
     InvoiceStatus,
     InvoiceType,
+    RecurrenceType,
     StudentFeeAssignment,
 )
+from apps.fees.services.fine_service import apply_invoice_fine
 from apps.fees.services.invoice_number_service import get_next_invoice_number
 from apps.fees.services.waiver_service import calculate_applicable_waiver
 from apps.institutions.models import AcademicSession, Institution
@@ -170,6 +176,32 @@ def generate_single_student_invoice(
 
     with transaction.atomic():
         invoice_num = get_next_invoice_number(institution, billing_year)
+        effective_fine_rule = fine_rule
+        if (
+            effective_fine_rule is None
+            and fee_structure
+            and fee_structure.late_fee_amount > Decimal("0.00")
+        ):
+            effective_fine_rule, _ = FineRule.objects.get_or_create(
+                institution=institution,
+                name=f"{fee_structure.name} Late Penalty",
+                defaults={
+                    "fine_type": FineType.FIXED,
+                    "grace_period_days": fee_structure.grace_period_days,
+                    "amount": fee_structure.late_fee_amount,
+                    "is_active": True,
+                },
+            )
+            if (
+                effective_fine_rule.amount != fee_structure.late_fee_amount
+                or effective_fine_rule.grace_period_days != fee_structure.grace_period_days
+            ):
+                effective_fine_rule.amount = fee_structure.late_fee_amount
+                effective_fine_rule.grace_period_days = fee_structure.grace_period_days
+                effective_fine_rule.save(
+                    update_fields=["amount", "grace_period_days", "updated_at"]
+                )
+
         inv = Invoice.objects.create(
             institution=institution,
             invoice_number=invoice_num,
@@ -183,7 +215,7 @@ def generate_single_student_invoice(
             status=InvoiceStatus.ISSUED if as_issued else InvoiceStatus.DRAFT,
             issue_date=iss_date,
             due_date=d_date,
-            fine_rule=fine_rule,
+            fine_rule=effective_fine_rule,
         )
 
         subtotal = Decimal("0.00")
@@ -213,10 +245,82 @@ def generate_single_student_invoice(
                 )
             )
 
+        arrears_principal = Decimal("0.00")
+        arrears_fine = Decimal("0.00")
+        rolled_labels: list[str] = []
+
+        if invoice_type == InvoiceType.MONTHLY and billing_month:
+            prior_unpaid = list(
+                Invoice.objects.select_for_update()
+                .filter(
+                    institution=institution,
+                    student=student,
+                    session=session,
+                    invoice_type=InvoiceType.MONTHLY,
+                    status__in=[
+                        InvoiceStatus.ISSUED,
+                        InvoiceStatus.PARTIALLY_PAID,
+                        InvoiceStatus.OVERDUE,
+                    ],
+                    due_amount__gt=Decimal("0.00"),
+                    is_deleted=False,
+                )
+                .filter(
+                    Q(billing_year__lt=billing_year)
+                    | Q(billing_year=billing_year, billing_month__lt=billing_month)
+                )
+                .exclude(id=inv.id)
+                .order_by("billing_year", "billing_month")
+            )
+
+            for prev_inv in prior_unpaid:
+                prev_inv = apply_invoice_fine(prev_inv, evaluation_date=iss_date, rule=fine_rule)
+                prev_fine = prev_inv.fine_amount or Decimal("0.00")
+                prev_principal = max(Decimal("0.00"), prev_inv.due_amount - prev_fine)
+                arrears_principal += prev_principal
+                arrears_fine += prev_fine
+                month_label = (
+                    f"{calendar.month_name[prev_inv.billing_month]} {prev_inv.billing_year}"
+                    if prev_inv.billing_month and 1 <= prev_inv.billing_month <= 12
+                    else f"M{prev_inv.billing_month}/{prev_inv.billing_year}"
+                )
+                rolled_labels.append(f"{prev_inv.invoice_number} ({month_label})")
+                prev_inv.status = InvoiceStatus.CANCELLED
+                prev_inv.cancellation_reason = f"Carried forward to {inv.invoice_number}"
+                prev_inv.save(update_fields=["status", "cancellation_reason", "updated_at"])
+
+        if arrears_principal > Decimal("0.00"):
+            arrears_head, _ = FeeHead.objects.get_or_create(
+                institution=institution,
+                code="ARREARS",
+                defaults={
+                    "name_en": "Previous Month Due",
+                    "name_bn": "পূর্ববর্তী মাসের বকেয়া",
+                    "fee_type": FeeType.OTHER,
+                    "recurrence": RecurrenceType.ONE_TIME,
+                    "is_optional": False,
+                    "is_refundable": False,
+                    "is_active": True,
+                },
+            )
+            subtotal += arrears_principal
+            lines.append(
+                InvoiceLine(
+                    institution=institution,
+                    invoice=inv,
+                    fee_head=arrears_head,
+                    description=f"Previous Month Due ({', '.join(rolled_labels)})"[:255],
+                    amount=arrears_principal,
+                    waiver_amount=Decimal("0.00"),
+                    payable_amount=arrears_principal,
+                )
+            )
+
         InvoiceLine.objects.bulk_create(lines)
         inv.subtotal_amount = subtotal
         inv.waiver_amount = total_waiver
-        inv.total_payable = max(Decimal("0.00"), subtotal - total_waiver)
+        inv.fine_amount = arrears_fine
+        inv.total_payable = max(Decimal("0.00"), subtotal - total_waiver + arrears_fine)
         inv.due_amount = inv.total_payable
         inv.save(
             update_fields=[
@@ -427,3 +531,265 @@ def cancel_invoice(invoice: Invoice, reason: str = "") -> Invoice:
     invoice.cancellation_reason = reason
     invoice.save(update_fields=["status", "cancellation_reason", "updated_at"])
     return invoice
+
+
+def sync_overdue_and_arrears(
+    institution: Institution,
+    billing_year: int | None = None,
+    billing_month: int | None = None,
+) -> dict[str, int]:
+    """Evaluate overdue penalties and roll older unpaid monthly invoices into current-month ones."""
+    today = timezone.localdate()
+    target_year = billing_year or today.year
+    target_month = billing_month or today.month
+
+    # 1. Evaluate overdue penalties on all unpaid/overdue invoices past due_date
+    unpaid_qs = Invoice.objects.filter(
+        institution=institution,
+        status__in=[InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID, InvoiceStatus.OVERDUE],
+        due_date__lt=today,
+        due_amount__gt=Decimal("0.00"),
+        is_deleted=False,
+    ).select_related("fine_rule", "enrollment", "session")
+
+    fines_updated = 0
+    for inv in unpaid_qs:
+        old_fine = inv.fine_amount
+        updated = apply_invoice_fine(inv, evaluation_date=today)
+        if updated.fine_amount != old_fine:
+            fines_updated += 1
+
+    # 2. Roll older unpaid monthly invoices into existing current-month invoices
+    current_invoices = Invoice.objects.filter(
+        institution=institution,
+        invoice_type=InvoiceType.MONTHLY,
+        billing_year=target_year,
+        billing_month=target_month,
+        status__in=[InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID, InvoiceStatus.OVERDUE],
+        is_deleted=False,
+    ).select_related("student", "session")
+
+    arrears_rolled = 0
+    with transaction.atomic():
+        for curr_inv in current_invoices:
+            prior_unpaid = list(
+                Invoice.objects.select_for_update()
+                .filter(
+                    institution=institution,
+                    student=curr_inv.student,
+                    session=curr_inv.session,
+                    invoice_type=InvoiceType.MONTHLY,
+                    status__in=[
+                        InvoiceStatus.ISSUED,
+                        InvoiceStatus.PARTIALLY_PAID,
+                        InvoiceStatus.OVERDUE,
+                    ],
+                    due_amount__gt=Decimal("0.00"),
+                    is_deleted=False,
+                )
+                .filter(
+                    Q(billing_year__lt=target_year)
+                    | Q(billing_year=target_year, billing_month__lt=target_month)
+                )
+                .exclude(id=curr_inv.id)
+                .order_by("billing_year", "billing_month")
+            )
+            if not prior_unpaid:
+                continue
+
+            arrears_principal = Decimal("0.00")
+            arrears_fine = Decimal("0.00")
+            rolled_labels: list[str] = []
+            for prev_inv in prior_unpaid:
+                prev_fine = prev_inv.fine_amount or Decimal("0.00")
+                prev_principal = max(Decimal("0.00"), prev_inv.due_amount - prev_fine)
+                arrears_principal += prev_principal
+                arrears_fine += prev_fine
+                month_label = (
+                    f"{calendar.month_name[prev_inv.billing_month]} {prev_inv.billing_year}"
+                    if prev_inv.billing_month and 1 <= prev_inv.billing_month <= 12
+                    else f"M{prev_inv.billing_month}/{prev_inv.billing_year}"
+                )
+                rolled_labels.append(f"{prev_inv.invoice_number} ({month_label})")
+                prev_inv.status = InvoiceStatus.CANCELLED
+                prev_inv.cancellation_reason = f"Carried forward to {curr_inv.invoice_number}"
+                prev_inv.save(update_fields=["status", "cancellation_reason", "updated_at"])
+
+            if arrears_principal > Decimal("0.00"):
+                arrears_head, _ = FeeHead.objects.get_or_create(
+                    institution=institution,
+                    code="ARREARS",
+                    defaults={
+                        "name_en": "Previous Month Due",
+                        "name_bn": "পূর্ববর্তী মাসের বকেয়া",
+                        "fee_type": FeeType.OTHER,
+                        "recurrence": RecurrenceType.ONE_TIME,
+                        "is_optional": False,
+                        "is_refundable": False,
+                        "is_active": True,
+                    },
+                )
+                existing_line = InvoiceLine.objects.filter(
+                    invoice=curr_inv, fee_head=arrears_head
+                ).first()
+                if existing_line:
+                    existing_line.amount += arrears_principal
+                    existing_line.payable_amount += arrears_principal
+                    existing_line.save(update_fields=["amount", "payable_amount", "updated_at"])
+                else:
+                    InvoiceLine.objects.create(
+                        institution=institution,
+                        invoice=curr_inv,
+                        fee_head=arrears_head,
+                        description=f"Previous Month Due ({', '.join(rolled_labels)})"[:255],
+                        amount=arrears_principal,
+                        waiver_amount=Decimal("0.00"),
+                        payable_amount=arrears_principal,
+                    )
+                curr_inv.subtotal_amount += arrears_principal
+
+            curr_inv.fine_amount += arrears_fine
+            curr_inv.total_payable = max(
+                Decimal("0.00"),
+                curr_inv.subtotal_amount - curr_inv.waiver_amount + curr_inv.fine_amount,
+            )
+            curr_inv.due_amount = max(
+                Decimal("0.00"), curr_inv.total_payable - curr_inv.paid_amount
+            )
+            curr_inv.save(
+                update_fields=[
+                    "subtotal_amount",
+                    "fine_amount",
+                    "total_payable",
+                    "due_amount",
+                    "updated_at",
+                ]
+            )
+            arrears_rolled += len(prior_unpaid)
+
+        # 3. Ensure approved StudentWaivers are reflected on unpaid current-month invoices
+        for curr_inv in current_invoices:
+            if apply_student_waivers_to_invoice(curr_inv):
+                fines_updated += 0  # kept for return shape compatibility
+
+    return {"fines_updated": fines_updated, "arrears_rolled": arrears_rolled}
+
+
+def apply_student_waivers_to_invoice(invoice: Invoice) -> bool:
+    """Re-evaluate approved StudentWaivers on an unpaid invoice's non-arrears lines."""
+    if invoice.status not in [
+        InvoiceStatus.ISSUED,
+        InvoiceStatus.PARTIALLY_PAID,
+        InvoiceStatus.OVERDUE,
+    ]:
+        return False
+
+    ref_date = invoice.issue_date or timezone.localdate()
+    total_waiver = Decimal("0.00")
+    changed = False
+
+    for line in invoice.lines.select_related("fee_head").all():
+        if line.fee_head.code == "ARREARS":
+            total_waiver += line.waiver_amount
+            continue
+        new_waiver = calculate_applicable_waiver(
+            invoice.student, line.fee_head, line.amount, billing_date=ref_date
+        )
+        if new_waiver != line.waiver_amount:
+            line.waiver_amount = new_waiver
+            line.payable_amount = max(Decimal("0.00"), line.amount - new_waiver)
+            line.save(update_fields=["waiver_amount", "payable_amount", "updated_at"])
+            changed = True
+        total_waiver += line.waiver_amount
+
+    if changed or total_waiver != invoice.waiver_amount:
+        invoice.waiver_amount = total_waiver
+        invoice.total_payable = max(
+            Decimal("0.00"),
+            invoice.subtotal_amount - invoice.waiver_amount + invoice.fine_amount,
+        )
+        invoice.due_amount = max(Decimal("0.00"), invoice.total_payable - invoice.paid_amount)
+        invoice.save(update_fields=["waiver_amount", "total_payable", "due_amount", "updated_at"])
+        return True
+    return False
+
+
+def ensure_monthly_invoices_for_period(
+    institution: Institution,
+    billing_year: int | None = None,
+    billing_month: int | None = None,
+    class_level_id: UUID | str | None = None,
+    section_id: UUID | str | None = None,
+) -> dict[str, int]:
+    """Idempotently ensure monthly invoices exist for active students and evaluate overdue fines."""
+    from apps.institutions.selectors import get_current_academic_session
+
+    today = timezone.localdate()
+    target_year = billing_year or today.year
+    target_month = billing_month or today.month
+
+    session = get_current_academic_session(institution.id)
+    if not session:
+        return {"created": 0, "fines_updated": 0}
+
+    enrollments_qs = StudentEnrollment.objects.filter(
+        institution=institution,
+        session=session,
+        status=EnrollmentStatus.ACTIVE,
+        is_deleted=False,
+    ).select_related("student", "class_level")
+    if class_level_id:
+        enrollments_qs = enrollments_qs.filter(class_level_id=class_level_id)
+    if section_id:
+        enrollments_qs = enrollments_qs.filter(section_id=section_id)
+
+    active_structures = {
+        fs.class_level_id: fs
+        for fs in FeeStructure.objects.filter(
+            institution=institution,
+            session=session,
+            is_active=True,
+            is_deleted=False,
+        ).prefetch_related("items__fee_head")
+    }
+
+    existing_student_ids = set(
+        Invoice.objects.filter(
+            institution=institution,
+            session=session,
+            invoice_type=InvoiceType.MONTHLY,
+            billing_year=target_year,
+            billing_month=target_month,
+            is_deleted=False,
+        )
+        .exclude(status=InvoiceStatus.CANCELLED)
+        .values_list("student_id", flat=True)
+    )
+
+    created_count = 0
+    for enr in enrollments_qs:
+        if enr.student_id in existing_student_ids:
+            continue
+        fs = active_structures.get(enr.class_level_id)
+        if not fs:
+            continue
+        try:
+            generate_single_student_invoice(
+                student=enr.student,
+                session=session,
+                invoice_type=InvoiceType.MONTHLY,
+                billing_year=target_year,
+                billing_month=target_month,
+                fee_structure=fs,
+                as_issued=True,
+            )
+            created_count += 1
+        except Exception:
+            continue
+
+    sync_res = sync_overdue_and_arrears(
+        institution=institution,
+        billing_year=target_year,
+        billing_month=target_month,
+    )
+    return {"created": created_count, "fines_updated": sync_res["fines_updated"]}

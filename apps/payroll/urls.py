@@ -4,6 +4,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from apps.payroll.views import (
+    PayrollAttendanceRuleViewSet,
     PayrollRunViewSet,
     PayslipViewSet,
     SalaryComponentViewSet,
@@ -25,6 +26,7 @@ router.register("overrides", StaffSalaryOverrideViewSet, basename="override")
 router.register("loans", StaffLoanViewSet, basename="loan")
 router.register("runs", PayrollRunViewSet, basename="run")
 router.register("payslips", PayslipViewSet, basename="payslip")
+router.register("attendance-rules", PayrollAttendanceRuleViewSet, basename="attendance-rule")
 
 urlpatterns = [
     path("", include(router.urls)),

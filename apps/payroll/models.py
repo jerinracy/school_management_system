@@ -9,6 +9,7 @@ from django.db import models
 from django.utils import timezone
 
 from apps.core.models import SoftDeleteMixin, TenantOwnedModel
+from apps.staff.models import StaffType
 
 
 class ComponentType(models.TextChoices):
@@ -500,10 +501,14 @@ class Payslip(TenantOwnedModel):
     unpaid_leave_days = models.DecimalField(max_digits=5, decimal_places=1, default=Decimal("0.0"))
     absent_days = models.DecimalField(max_digits=5, decimal_places=1, default=Decimal("0.0"))
     overtime_hours = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("0.00"))
+    proxy_count = models.PositiveSmallIntegerField(default=0)
 
     # Monetary Summary (BDT)
     basic_salary = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     overtime_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    proxy_bonus_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
     bonus_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     gross_earnings = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
 
@@ -530,6 +535,7 @@ class Payslip(TenantOwnedModel):
     )
     is_paid = models.BooleanField(default=False, db_index=True)
     paid_at = models.DateTimeField(null=True, blank=True)
+    paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     payment_reference = models.CharField(max_length=100, blank=True)
     notes = models.TextField(blank=True)
 
@@ -589,3 +595,50 @@ class PayslipLine(TenantOwnedModel):
 
     def __str__(self) -> str:
         return f"{self.name_en}: ৳{self.amount}"
+
+
+class PayrollAttendanceRule(TenantOwnedModel, SoftDeleteMixin):
+    """Role/staff-type configurable attendance penalty and proxy bonus rules."""
+
+    staff_type = models.CharField(
+        max_length=30,
+        choices=StaffType.choices,
+        db_index=True,
+    )
+    late_threshold = models.PositiveSmallIntegerField(
+        default=3,
+        help_text="Number of late arrivals that trigger 1 penalty unit (e.g. 3 = 2 free lates, penalty on 3rd).",
+    )
+    late_penalty_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Fixed BDT deduction per late penalty unit (0.00 = 1 day pro-rata salary).",
+    )
+    absent_penalty_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Fixed BDT deduction per absent day (0.00 = 1 day pro-rata salary).",
+    )
+    proxy_bonus_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Fixed BDT bonus per substitute/proxy class taken in the month.",
+    )
+
+    class Meta(TenantOwnedModel.Meta):
+        verbose_name = "Payroll Attendance Rule"
+        verbose_name_plural = "Payroll Attendance Rules"
+        ordering = ["staff_type"]
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["institution", "staff_type"],
+                condition=models.Q(is_deleted=False),
+                name="unique_payroll_attendance_rule_per_staff_type",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.get_staff_type_display()} (Late>={self.late_threshold}, Proxy: BDT {self.proxy_bonus_amount})"

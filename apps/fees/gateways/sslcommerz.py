@@ -71,9 +71,7 @@ class SSLCommerzAdapter(PaymentGatewayAdapter):
 
     def __init__(self) -> None:
         # No defaults: missing credentials must fail loudly (sandbox only).
-        self.store_id = require_env(
-            "SSLCOMMERZ_STORE_ID", os.getenv("SSLCOMMERZ_STORE_ID")
-        )
+        self.store_id = require_env("SSLCOMMERZ_STORE_ID", os.getenv("SSLCOMMERZ_STORE_ID"))
         self.store_passwd = require_env(
             "SSLCOMMERZ_STORE_PASSWD", os.getenv("SSLCOMMERZ_STORE_PASSWD")
         )
@@ -142,9 +140,38 @@ class SSLCommerzAdapter(PaymentGatewayAdapter):
             return None
         return data
 
-    def _invalid(
-        self, params: dict[str, Any], message: str
-    ) -> dict[str, Any]:
+    def _query_val_id_by_tran_id(self, tran_id: str) -> str | None:
+        """Look up val_id from SSLCommerz server by merchant tran_id."""
+        query_url = f"{self.base_url}/validator/api/merchantTransIDvalidationAPI.php"
+        check_params = {
+            "tran_id": tran_id,
+            "store_id": self.store_id,
+            "store_passwd": self.store_passwd,
+            "format": "json",
+        }
+        try:
+            resp = requests.get(query_url, params=check_params, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("SSLCommerz tran_id query API call failed: %s", exc)
+            return None
+        if not isinstance(data, dict):
+            return None
+        elements = data.get("element")
+        if not isinstance(elements, list):
+            return None
+        for item in elements:
+            if (
+                isinstance(item, dict)
+                and item.get("status") in ["VALID", "VALIDATED"]
+                and str(item.get("tran_id", "")) == tran_id
+                and item.get("val_id")
+            ):
+                return str(item["val_id"])
+        return None
+
+    def _invalid(self, params: dict[str, Any], message: str) -> dict[str, Any]:
         return {
             "is_valid": False,
             "transaction_id": "",
@@ -162,7 +189,6 @@ class SSLCommerzAdapter(PaymentGatewayAdapter):
         cancel_url: str,
     ) -> dict[str, Any]:
         session_url = f"{self.base_url}/gwprocess/v4/api.php"
-        student = payment.student
 
         # ONE order id: tran_id == str(payment.id) == gateway_order_id.
         tran_id = str(payment.id)
@@ -198,9 +224,7 @@ class SSLCommerzAdapter(PaymentGatewayAdapter):
             data = resp.json()
         except (requests.RequestException, ValueError) as exc:
             # No mock fallback: a failed session creation is an error.
-            raise GatewayError(
-                f"SSLCommerz session creation failed: {exc}"
-            ) from exc
+            raise GatewayError(f"SSLCommerz session creation failed: {exc}") from exc
 
         if not isinstance(data, dict) or data.get("status") != "SUCCESS":
             raise GatewayError(
@@ -211,8 +235,7 @@ class SSLCommerzAdapter(PaymentGatewayAdapter):
         gateway_url = data.get("GatewayPageURL")
         if not sessionkey or not gateway_url:
             raise GatewayError(
-                "SSLCommerz session creation returned SUCCESS without "
-                "sessionkey/GatewayPageURL."
+                "SSLCommerz session creation returned SUCCESS without " "sessionkey/GatewayPageURL."
             )
 
         return {
@@ -232,6 +255,8 @@ class SSLCommerzAdapter(PaymentGatewayAdapter):
         # Caller-supplied "status" is NEVER trusted. Only val_id +
         # a server validation call can prove this payment.
         val_id = params.get("val_id")
+        if not val_id:
+            val_id = self._query_val_id_by_tran_id(str(payment.id))
         if not val_id:
             return self._invalid(
                 params,

@@ -28,6 +28,8 @@ import {
 import { studentsApi } from "@/features/students/api/studentsApi";
 import { staffApi } from "@/features/staff/api/staffApi";
 import { academicApi } from "@/features/academics/api/academicApi";
+import { apiClient } from "@/lib/api-client";
+import { usePermission } from "@/features/auth/permissions";
 
 export default function DailyAttendancePage() {
   const { t } = useTranslation();
@@ -41,8 +43,12 @@ export default function DailyAttendancePage() {
   const [selectedClass, setSelectedClass] = useState("ALL");
   const [selectedDepartment, setSelectedDepartment] = useState("ALL");
 
+  const canManageAttendance = usePermission("attendance.manage");
   // Recompute & Manual Modals
   const [showRecomputeModal, setShowRecomputeModal] = useState(false);
+  const [waiveLateTarget, setWaiveLateTarget] = useState<DailyAttendanceItem | null>(null);
+  const [waiveLateReason, setWaiveLateReason] = useState("");
+  const [isWaivingLate, setIsWaivingLate] = useState(false);
   const [recomputeStartDate, setRecomputeStartDate] = useState(todayStr);
   const [recomputeEndDate, setRecomputeEndDate] = useState(todayStr);
   const [showBatchModal, setShowBatchModal] = useState(false);
@@ -462,22 +468,38 @@ export default function DailyAttendancePage() {
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <select
-                        value={r.status}
-                        onChange={(e) =>
-                          updateStatusMutation.mutate({
-                            record: r,
-                            newStatus: e.target.value as "present" | "late" | "absent" | "half_day" | "leave" | "holiday",
-                          })
-                        }
-                        className="h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] focus:outline-hidden dark:border-slate-700 dark:bg-slate-900"
-                      >
-                        <option value="present">Present</option>
-                        <option value="late">Late</option>
-                        <option value="absent">Absent</option>
-                        <option value="half_day">Half Day</option>
-                        <option value="leave">On Leave</option>
-                      </select>
+                      <div className="inline-flex items-center gap-1.5">
+                        {canManageAttendance && userType === "staff" && r.status === "late" && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              setWaiveLateTarget(r);
+                              setWaiveLateReason("");
+                            }}
+                            className="h-7 px-2 text-[11px] border-amber-300 text-amber-700 hover:bg-amber-50"
+                          >
+                            {t("attendance.forceNotLate", "Force Not Late")}
+                          </Button>
+                        )}
+                        <select
+                          value={r.status}
+                          onChange={(e) =>
+                            updateStatusMutation.mutate({
+                              record: r,
+                              newStatus: e.target.value as "present" | "late" | "absent" | "half_day" | "leave" | "holiday",
+                            })
+                          }
+                          className="h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] focus:outline-hidden dark:border-slate-700 dark:bg-slate-900"
+                        >
+                          <option value="present">Present</option>
+                          <option value="late">Late</option>
+                          <option value="absent">Absent</option>
+                          <option value="half_day">Half Day</option>
+                          <option value="leave">On Leave</option>
+                        </select>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -615,6 +637,66 @@ export default function DailyAttendancePage() {
                 className="bg-emerald-800 hover:bg-emerald-900 text-white"
               >
                 {batchManualMutation.isPending ? t("common.saving", "Saving...") : t("attendance.applyBatch", "Apply Roll Call")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Force Not Late Override */}
+      {waiveLateTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                {t("attendance.forceNotLate", "Force Clear Late Attendance")}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setWaiveLateTarget(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Mark <strong>{waiveLateTarget.staff_name || "Staff"}</strong> ({waiveLateTarget.date}) as{" "}
+              <strong>Present (Not Late)</strong> so it does not count toward payroll late penalties.
+            </p>
+            <Input
+              value={waiveLateReason}
+              onChange={(e) => setWaiveLateReason(e.target.value)}
+              placeholder={t("attendance.forceNotLateReason", "Mandatory reason (e.g. Official duty / Approved delay)...")}
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setWaiveLateTarget(null)}>
+                {t("common.cancel", "Cancel")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={isWaivingLate || !waiveLateReason.trim()}
+                onClick={() => {
+                  void (async () => {
+                    setIsWaivingLate(true);
+                    try {
+                      const postFn = apiClient.POST as (
+                        path: string,
+                        init: { params: { path: { id: string } }; body: { reason: string } }
+                      ) => Promise<{ error?: unknown }>;
+                      await postFn("/api/v1/attendance/daily/{id}/waive-late/", {
+                        params: { path: { id: waiveLateTarget.id } },
+                        body: { reason: waiveLateReason.trim() },
+                      });
+                      setWaiveLateTarget(null);
+                      void queryClient.invalidateQueries({ queryKey: ["daily-attendance"] });
+                    } finally {
+                      setIsWaivingLate(false);
+                    }
+                  })();
+                }}
+                className="bg-amber-600 hover:bg-amber-700 text-white"
+              >
+                {isWaivingLate ? t("common.saving", "Saving...") : t("attendance.confirmNotLate", "Confirm Not Late")}
               </Button>
             </div>
           </div>
