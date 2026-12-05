@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- **Professional Push Notifications & FCM Data Payload Injection (Task 35)**:
+  - `apps/communications/services/push_service.py`: Updated `FirebaseAdminClient.send_to_token` to always inject `title` and `body` directly into the `data_payload` map in addition to the `messaging.Notification` envelope. This guarantees client foreground and background handlers receive non-empty message text regardless of SDK parsing mode.
+  - `apps/communications/services/chat_service.py`: Upgraded 1-to-1 chat push notification titles to professional presentation format: `👨‍🏫 [Teacher Name] • [Subject]` for teachers, or `💬 [Sender Name]` for guardians/students, with complete message content in `body`.
+  - Verified tests in `apps/communications/tests/test_notices_chat.py` and `apps/communications/tests/test_notifications.py` (12/12 passing).
+
+- **Emergency Broadcast Push & Notice Delivery, 1-to-1 Chat Push Notifications (Task 34)**:
+  - `apps/communications/views.py`: Fixed `EmergencyAlertViewSet.perform_create` to send real push notifications via `send_push_notification()` to all active recipients when `"push"` or `"in_app"` is selected in channels.
+  - Automatically mirrored broadcast `EmergencyAlert`s into the `Notice` table as published urgent notices (`category=NoticeCategory.EMERGENCY`, `is_pinned=True`) so they immediately show in the app's Notice Section.
+  - `apps/communications/services/chat_service.py`: Enriched 1-to-1 chat push notification payload with `category="chat"`, `type="chat"`, `thread_id`, and `entity_id`.
+  - `apps/communications/services/push_service.py`: Added `"chat"` and `"message"` categories with high delivery priority and channel routing.
+  - Added comprehensive automated tests in `apps/communications/tests/test_notices_chat.py`.
+
+- **Firebase Admin SDK & Push Notification Configuration (Task 33)**:
+  - Installed `firebase-admin` (6.9.0) in the Django backend environment and updated `requirements.txt`.
+  - Configured `FIREBASE_CREDENTIALS_PATH` in `.env`, `.env.example`, and `config/settings/base.py` pointing to `/home/sifat/Desktop/Firebase/school-ms-e3d1b-firebase-adminsdk-fbsvc-6f455576ae.json`.
+  - `apps/communications/services/push_service.py`: Implemented `FirebaseAdminClient` utilizing Firebase Admin messaging for real-time push deliveries to mobile devices via FCM HTTP v1.
+  - Added Android notification channel mappings (`emergency_channel`, `attendance_channel`, `fees_channel`, `academics_channel`, `notices_channel`) and APNs payload configs.
+  - Implemented automatic invalid token handling (`InvalidRegistration` / `UnregisteredError`) to deactivate dead device tokens.
+  - Preserved fast `FCMMockClient` in test environments (`config/settings/test.py`).
+  - Added direct mobile registration endpoints: `POST /api/v1/devices/fcm/` and `DELETE /api/v1/devices/fcm/<token>/` in `apps/devices/urls.py` via `FCMDeviceRegistrationView`.
+  - Added comprehensive automated tests in `apps/communications/tests/test_notifications.py`.
+
+- **Chat Thread Session Binding, Backfill & 404 Resolution (Task 32)**:
+  - `ChatThreadViewSet.create()`: Explicitly bound `session_id` when creating chat threads, defaulting to active academic session when not provided.
+  - Backfilled existing threads whose `session_id is None` when matched, ensuring threads can never become inaccessible orphans.
+  - `ChatThreadViewSet.get_queryset()`: Enriched active session filter with `Q(session_id=current_session.id) | Q(session_id__isnull=True)` and added `is_deleted=False` filtering so participants never receive 404 when querying valid threads or see soft-deleted duplicates.
+  - Data backfill & duplicate cleanup: updated existing threads for teachers Tanvir Ahmed and Roksana Parvin to active session 2026, and soft-deleted empty duplicate thread `926ea1fa-b6a1-43eb-a107-ee1093efb528` for Guardian 2 and teacher Anisur Rahman.
+  - Added automated test in `apps/communications/tests/test_notices_chat.py`.
+
+- **Student Results Access Permission & Subject Breakdown (Task 31)**:
+  - **Results Permission & Scoping (`apps/results/permissions.py`, `views.py`)**:
+    - Created `CanViewResultsOrSelf` permission class granting access to users with `results.view` role permission or authenticated students and guardians.
+    - Updated `ExamResultViewSet`, `ResultPublicationViewSet`, `SubjectResultViewSet`, and `ReportCardViewSet` to use `CanViewResultsOrSelf`, fixing `PermissionDenied` errors for students and guardians.
+    - Added phone-based fallback resolution (`Student.objects.filter(phone=user.phone)`) for students whose `user.student_profile` OneToOne pointer was not explicitly populated.
+    - Filtered querysets strictly: students only access published results (`is_published=True`) matching their own student record; guardians only access published results for their active wards.
+  - **Subject-wise Marks & Breakdown Serialization (`apps/results/serializers.py`, `views.py`)**:
+    - `ExamResultSerializer`: Added serialized `subject_results` breakdown (`creative_marks`, `mcq_marks`, `practical_marks`, `total_marks`, `full_marks`, `grade_point`, `letter_grade`) and `report_card_pdf_url`.
+    - `ExamResultViewSet.summary()`: Returns personal student results summary with subject breakdown when called with `student` / `student_id`. Automatically resolves to the student's latest published exam when `exam_id` is omitted, eliminating 400 validation errors.
+    - Returns 404 with clear message when student has no published results instead of parameter validation error.
+    - `ResultPublicationSerializer`: Added `academic_year` (sourced from `exam.session.name`), `name_en`, and `name_bn`.
+  - **Automated Tests**:
+    - Added comprehensive test `test_student_can_view_published_results_and_subject_breakdown` in `apps/results/tests/test_api.py`.
+    - All 46 tests in `apps/results/tests/` passing.
+
 - **Unenrolled Session Access Lock & Full Routine/Teacher/Chat Isolation (Task 30)**:
   - **Unenrolled Session Mobile Screen & App Lock (`school_app`)**:
     - Created `UnenrolledSessionScreen`: When a student or active ward is not enrolled in the active session (e.g. 2027), a dedicated full-screen blocking view is presented with bilingual warning: *"আপনি সেশন ২০২৭-এ নথিভুক্ত নন / You are not enrolled in session 2027"*.

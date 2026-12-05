@@ -19,6 +19,8 @@ from apps.communications.models import (
     DeviceToken,
     EmergencyAlert,
     Notice,
+    NoticeAudience,
+    NoticeCategory,
     NotificationDelivery,
     NotificationPreference,
     NotificationTemplate,
@@ -204,6 +206,56 @@ class DeviceTokenViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         )
 
 
+class FCMDeviceRegistrationView(APIView):
+    """
+    Direct registration endpoint for mobile apps posting to /api/v1/devices/fcm/
+    Supports both registration_id/token and type/platform payload schemas.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary="Register FCM Device Token",
+        responses={200: OpenApiResponse(description="Token registered successfully.")},
+    )
+    def post(self, request: Any) -> Response:
+        user = request.user
+        assert isinstance(user, User)
+        token = request.data.get("token") or request.data.get("registration_id")
+        if not token:
+            return Response(
+                {"code": "VALIDATION_ERROR", "message": "token or registration_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        platform = request.data.get("platform") or request.data.get("type", "android")
+        device_id = request.data.get("device_id", "")
+        DeviceToken.objects.update_or_create(
+            institution=user.institution,
+            user=user,
+            token=token,
+            defaults={
+                "device_id": device_id,
+                "platform": platform,
+                "is_active": True,
+            },
+        )
+        return Response({"status": "registered", "token": token}, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        summary="Deregister FCM Device Token",
+        responses={204: OpenApiResponse(description="Token deregistered successfully.")},
+    )
+    def delete(self, request: Any, token: str | None = None) -> Response:
+        user = request.user
+        assert isinstance(user, User)
+        token_val = token or request.data.get("token") or request.data.get("registration_id")
+        if token_val:
+            DeviceToken.objects.filter(
+                institution=user.institution, user=user, token=token_val
+            ).update(is_active=False)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class NotificationPreferenceView(APIView):
     """Retrieve and update current user's notification preferences."""
 
@@ -379,7 +431,7 @@ class ChatThreadViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not institution:
             return ChatThread.objects.none()
 
-        qs = ChatThread.objects.filter(institution=institution).select_related(
+        qs = ChatThread.objects.filter(institution=institution, is_deleted=False).select_related(
             "teacher", "guardian", "student"
         )
         if getattr(user, "is_superuser", False) or "institution_admin" in (
@@ -414,9 +466,9 @@ class ChatThreadViewSet(TenantScopedMixin, viewsets.ModelViewSet):
             base_qs = qs.filter(q).distinct()
 
         # Session filtering: default to active session if not explicitly provided
-        session_id = self.request.query_params.get("session") or self.request.headers.get(
-            "X-Academic-Session"
-        )
+        query_params = getattr(self.request, "query_params", getattr(self.request, "GET", {}))
+        headers = getattr(self.request, "headers", {})
+        session_id = query_params.get("session") or headers.get("X-Academic-Session")
         if session_id and session_id != "all":
             base_qs = base_qs.filter(session_id=session_id)
         elif not session_id:
@@ -424,7 +476,9 @@ class ChatThreadViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
             current_session = get_current_academic_session(institution.id)
             if current_session:
-                base_qs = base_qs.filter(session_id=current_session.id)
+                base_qs = base_qs.filter(
+                    Q(session_id=current_session.id) | Q(session_id__isnull=True)
+                )
 
         return base_qs
 
@@ -449,15 +503,26 @@ class ChatThreadViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not teacher_id:
             raise ValidationError({"teacher": "Teacher ID is required."})
 
+        from apps.institutions.selectors import get_current_academic_session
+
+        session_id = request.data.get("session")
+        if not session_id:
+            curr = get_current_academic_session(institution.id)
+            session_id = curr.id if curr else None
+
         existing = ChatThread.objects.filter(
             institution=institution,
             teacher_id=teacher_id,
             student=student,
             guardian=guardian,
             thread_type=thread_type,
+            is_deleted=False,
         ).first()
 
         if existing:
+            if existing.session_id is None and session_id:
+                existing.session_id = session_id
+                existing.save(update_fields=["session_id"])
             serializer = self.get_serializer(existing)
             return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -469,6 +534,7 @@ class ChatThreadViewSet(TenantScopedMixin, viewsets.ModelViewSet):
             student=student,
             guardian=guardian,
             thread_type=thread_type,
+            session_id=session_id,
         )
         return Response(self.get_serializer(thread).data, status=status.HTTP_201_CREATED)
 
@@ -563,6 +629,27 @@ class EmergencyAlertViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
         # Broadcast via SMS/Push with force_override_quiet_hours=True
         msg_text = alert.message_bn or alert.message_en
+
+        # Automatically mirror as a published urgent Notice so it shows on all mobile notice boards
+        try:
+            Notice.objects.create(
+                institution=institution,
+                title_en=alert.title,
+                title_bn=alert.title,
+                content_en=alert.message_en or alert.message_bn,
+                content_bn=alert.message_bn or alert.message_en,
+                category=NoticeCategory.EMERGENCY,
+                target_audience=NoticeAudience.ALL,
+                is_pinned=True,
+                is_published=True,
+                publish_date=timezone.now(),
+                created_by=user,
+            )
+        except Exception:
+            pass
+
+        from apps.communications.services.push_service import send_push_notification
+
         for r_user in recipients:
             user_phone = getattr(r_user, "phone", None)
             if "sms" in channels and user_phone:
@@ -576,6 +663,27 @@ class EmergencyAlertViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     success += 1
                 else:
                     failed += 1
+
+            if "push" in channels or "in_app" in channels:
+                deliveries = send_push_notification(
+                    institution=institution,
+                    user=r_user,
+                    title=f"🚨 {alert.title}",
+                    body=msg_text,
+                    data={
+                        "type": "emergency",
+                        "category": "emergency",
+                        "entity_id": str(alert.id),
+                        "alert_id": str(alert.id),
+                        "severity": str(alert.severity),
+                    },
+                    language=getattr(r_user, "language_preference", "bn") or "bn",
+                )
+                for d in deliveries:
+                    if d.status == "sent":
+                        success += 1
+                    elif d.status == "failed":
+                        failed += 1
 
         alert.successful_deliveries = success
         alert.failed_deliveries = failed

@@ -6,12 +6,12 @@ from django.db import migrations
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("attendance", "0001_initial"),
+        ("attendance", "0003_studentleaverequest"),
     ]
 
     operations = [
         migrations.AlterModelOptions(
-            name='periodattendance',
+            name="periodattendance",
             options={
                 "permissions": [
                     ("take_period_attendance", "Can take period attendance"),
@@ -19,7 +19,7 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.AlterModelOptions(
-            name='attendancecorrection',
+            name="attendancecorrection",
             options={
                 "permissions": [
                     ("approve_attendance_correction", "Can approve attendance corrections"),

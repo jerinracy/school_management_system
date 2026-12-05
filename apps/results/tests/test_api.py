@@ -292,3 +292,77 @@ def test_exam_results_filter_by_class_and_section(admin_user, exam_setup):
     res = client.get(f"/api/v1/results/exam-results/?exam={exam.id}&class_level={dummy_uuid}")
     assert res.status_code == status.HTTP_200_OK
     assert res.json()["count"] == 0
+
+
+@pytest.mark.django_db
+def test_student_can_view_published_results_and_subject_breakdown(admin_user, exam_setup):
+    """Test that student can access publications and subject marks breakdown without PermissionDenied."""
+    from apps.results.models import ResultPublication
+
+    client, admin = admin_user
+    exam, exam_subject, student = exam_setup
+
+    # Calculate results
+    client.post("/api/v1/results/exam-results/calculate/", data={"exam_id": str(exam.id)})
+
+    # Publish results
+    ResultPublication.objects.create(
+        institution=exam.institution,
+        exam=exam,
+        is_published=True,
+        is_visible_to_students=True,
+        is_visible_to_guardians=True,
+    )
+
+    # Create student user and link to student
+    student_user = make_user(
+        institution=exam.institution,
+        username="student_tester",
+        phone="+8801799887766",
+        user_type=UserType.STUDENT,
+    )
+    student.user = student_user
+    student.phone = student_user.phone
+    student.save()
+
+    student_client = APIClient()
+    student_client.force_authenticate(user=student_user)
+
+    # 1. Access publications
+    pub_res = student_client.get(f"/api/v1/results/publications/?student={student.id}")
+    assert pub_res.status_code == status.HTTP_200_OK
+    pub_json = pub_res.json()
+    items = pub_json.get("results", pub_json) if isinstance(pub_json, dict) else pub_json
+    assert len(items) >= 1
+    assert items[0]["exam_name"] == exam.name
+    assert items[0]["academic_year"] == exam.session.name
+
+    # 2. Access personal result summary with subject breakdowns
+    sum_res = student_client.get(
+        f"/api/v1/results/exam-results/summary/?student={student.id}&exam_id={exam.id}"
+    )
+    assert sum_res.status_code == status.HTTP_200_OK
+    sum_data = sum_res.json()
+    assert sum_data["student"] == str(student.id)
+    assert sum_data["final_gpa"] == "5.00"
+    assert "subject_results" in sum_data
+    assert len(sum_data["subject_results"]) >= 1
+
+    # 2b. Access personal result summary with empty exam_id/term (fallback to latest exam)
+    fallback_res = student_client.get(
+        f"/api/v1/results/exam-results/summary/?student={student.id}&term=&exam_id="
+    )
+    assert fallback_res.status_code == status.HTTP_200_OK
+    assert fallback_res.json()["student"] == str(student.id)
+
+    # Check breakdown marks
+    sub_breakdown = sum_data["subject_results"][0]
+    assert sub_breakdown["subject_name"] == exam_subject.subject.name_en
+    assert Decimal(str(sub_breakdown["creative_marks"])) == Decimal("60.00")
+    assert Decimal(str(sub_breakdown["mcq_marks"])) == Decimal("25.00")
+    assert Decimal(str(sub_breakdown["total_marks"])) == Decimal("85.00")
+
+    # 3. Access subject-results endpoint
+    sub_res = student_client.get(f"/api/v1/results/subject-results/?exam={exam.id}")
+    assert sub_res.status_code == status.HTTP_200_OK
+    assert sub_res.json()["count"] >= 1

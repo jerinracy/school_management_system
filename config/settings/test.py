@@ -34,3 +34,6 @@ CELERY_TASK_EAGER_PROPAGATES = True
 
 # Disable Vite in tests
 DJANGO_VITE["default"]["dev_mode"] = False  # noqa: F405
+
+# Use Mock FCM in test suites
+FIREBASE_CREDENTIALS_PATH = ""

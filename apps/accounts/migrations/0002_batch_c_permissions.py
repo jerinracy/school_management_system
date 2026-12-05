@@ -6,12 +6,12 @@ from django.db import migrations
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("accounts", "0001_initial"),
+        ("accounts", "0002_backfill_superuser_institution"),
     ]
 
     operations = [
         migrations.AlterModelOptions(
-            name='user',
+            name="user",
             options={
                 "permissions": [
                     ("manage_users", "Can manage users"),
@@ -19,7 +19,7 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.AlterModelOptions(
-            name='role',
+            name="role",
             options={
                 "permissions": [
                     ("manage_roles", "Can manage roles"),

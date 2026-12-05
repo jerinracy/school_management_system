@@ -35,6 +35,7 @@ from apps.results.permissions import (
     CanManageGrading,
     CanPublishResults,
     CanViewResults,
+    CanViewResultsOrSelf,
 )
 from apps.results.serializers import (
     CumulativeCalculateSerializer,
@@ -169,7 +170,7 @@ class SubjectResultViewSet(viewsets.ReadOnlyModelViewSet):
     """Read-only view for evaluated subject scores and grade points."""
 
     serializer_class = SubjectResultSerializer
-    permission_classes = [IsAuthenticated, CanViewResults]
+    permission_classes = [IsAuthenticated, CanViewResultsOrSelf]
     filter_backends = [
         DjangoFilterBackend,
         filters.SearchFilter,
@@ -195,7 +196,7 @@ class SubjectResultViewSet(viewsets.ReadOnlyModelViewSet):
         inst_id = getattr(user, "institution_id", None)
         if not inst_id:
             return SubjectResult.objects.none()
-        return (
+        qs = (
             SubjectResult.objects.filter(institution_id=inst_id, is_deleted=False)
             .select_related(
                 "student",
@@ -204,6 +205,54 @@ class SubjectResultViewSet(viewsets.ReadOnlyModelViewSet):
             )
             .order_by("exam_subject__subject__name_en")
         )
+
+        if user and hasattr(user, "user_roles"):
+            roles = set(user.user_roles.values_list("role__code", flat=True))
+            is_student = "student" in roles or getattr(user, "user_type", None) == "student"
+            is_guardian = "guardian" in roles or getattr(user, "user_type", None) == "guardian"
+            is_staff = any(r in roles for r in ["admin", "teacher", "principal", "staff"])
+
+            if is_student and not is_staff:
+                stu_profile = getattr(user, "student_profile", None)
+                stu_id = stu_profile.id if stu_profile else None
+                if not stu_id:
+                    from apps.students.models import Student
+
+                    stu = Student.objects.filter(phone=user.phone, institution_id=inst_id).first()
+                    if stu:
+                        stu_id = stu.id
+                if not stu_id:
+                    return qs.none()
+                qs = qs.filter(
+                    student_id=stu_id,
+                    exam__publication__is_published=True,
+                    exam__publication__is_visible_to_students=True,
+                )
+            elif is_guardian and not is_staff:
+                guardians = (
+                    list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
+                )
+                wards = []
+                for g in guardians:
+                    if hasattr(g, "students"):
+                        wards.extend(list(g.students.values_list("id", flat=True)))
+                if not wards:
+                    from apps.guardians.models import Guardian
+                    from apps.students.models import StudentGuardian
+
+                    g_objs = Guardian.objects.filter(phone=user.phone, institution_id=inst_id)
+                    wards = list(
+                        StudentGuardian.objects.filter(guardian__in=g_objs).values_list(
+                            "student_id", flat=True
+                        )
+                    )
+                qs = qs.filter(
+                    student_id__in=wards,
+                    exam__publication__is_published=True,
+                    exam__publication__is_visible_to_guardians=True,
+                )
+
+        return qs
 
 
 @extend_schema_view(
@@ -275,20 +324,27 @@ class ExamResultViewSet(viewsets.ReadOnlyModelViewSet):
         # Enforce student/guardian visibility filters
         if user and hasattr(user, "user_roles"):
             roles = set(user.user_roles.values_list("role__code", flat=True))
-            if "student" in roles and not any(
-                r in roles for r in ["admin", "teacher", "principal"]
-            ):
+            is_student = "student" in roles or getattr(user, "user_type", None) == "student"
+            is_guardian = "guardian" in roles or getattr(user, "user_type", None) == "guardian"
+            is_staff = any(r in roles for r in ["admin", "teacher", "principal", "staff"])
+
+            if is_student and not is_staff:
                 stu_profile = getattr(user, "student_profile", None)
-                if not stu_profile:
+                stu_id = stu_profile.id if stu_profile else None
+                if not stu_id:
+                    from apps.students.models import Student
+
+                    stu = Student.objects.filter(phone=user.phone, institution_id=inst_id).first()
+                    if stu:
+                        stu_id = stu.id
+                if not stu_id:
                     return qs.none()
                 qs = qs.filter(
-                    student_id=stu_profile.id,
+                    student_id=stu_id,
                     exam__publication__is_published=True,
                     exam__publication__is_visible_to_students=True,
                 )
-            elif "guardian" in roles and not any(
-                r in roles for r in ["admin", "teacher", "principal"]
-            ):
+            elif is_guardian and not is_staff:
                 guardians = (
                     list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
                 )
@@ -296,6 +352,16 @@ class ExamResultViewSet(viewsets.ReadOnlyModelViewSet):
                 for g in guardians:
                     if hasattr(g, "students"):
                         wards.extend(list(g.students.values_list("id", flat=True)))
+                if not wards:
+                    from apps.guardians.models import Guardian
+                    from apps.students.models import StudentGuardian
+
+                    g_objs = Guardian.objects.filter(phone=user.phone, institution_id=inst_id)
+                    wards = list(
+                        StudentGuardian.objects.filter(guardian__in=g_objs).values_list(
+                            "student_id", flat=True
+                        )
+                    )
                 qs = qs.filter(
                     student_id__in=wards,
                     exam__publication__is_published=True,
@@ -306,7 +372,7 @@ class ExamResultViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_permissions(self):
         if self.action in ["list", "retrieve", "summary"]:
-            return [IsAuthenticated(), CanViewResults()]
+            return [IsAuthenticated(), CanViewResultsOrSelf()]
         if self.action == "calculate":
             return [IsAuthenticated(), CanCalculateResults()]
         return [DenyAll()]
@@ -343,10 +409,58 @@ class ExamResultViewSet(viewsets.ReadOnlyModelViewSet):
             return Response(res, status=status.HTTP_400_BAD_REQUEST)
         return Response(res, status=status.HTTP_200_OK)
 
-    @extend_schema(summary="Get statistical overview of exam performance and GPA distribution")
+    @extend_schema(
+        summary="Get statistical overview of exam performance and GPA distribution or personal student result"
+    )
     @action(detail=False, methods=["get"])
     def summary(self, request: Request) -> Response:
-        exam_id = request.query_params.get("exam_id")
+        exam_id = request.query_params.get("exam_id") or request.query_params.get("term")
+        student_id = request.query_params.get("student") or request.query_params.get("student_id")
+        user = getattr(request, "user", None)
+
+        if (
+            not student_id
+            and user
+            and (
+                getattr(user, "user_type", None) == "student"
+                or user.user_roles.filter(role__code="student").exists()
+            )
+        ):
+            from apps.students.models import Student
+
+            stu = (
+                getattr(user, "student_profile", None)
+                or Student.objects.filter(
+                    phone=user.phone, institution_id=user.institution_id
+                ).first()
+            )
+            if stu:
+                student_id = str(stu.id)
+
+        if student_id:
+            qs = self.get_queryset().filter(student_id=student_id)
+            if not qs.exists() and user:
+                from apps.students.models import Student
+
+                stu = Student.objects.filter(
+                    phone=user.phone, institution_id=user.institution_id
+                ).first()
+                if stu:
+                    qs = self.get_queryset().filter(student_id=stu.id)
+
+            if exam_id:
+                result = qs.filter(exam_id=exam_id).first()
+            else:
+                result = qs.order_by("-exam__start_date", "-created_at").first()
+
+            if result:
+                serializer = ExamResultSerializer(result)
+                return Response(serializer.data, status=status.HTTP_200_OK)
+            return Response(
+                {"detail": "No results published for this student yet."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
         if not exam_id:
             raise ValidationError({"exam_id": "exam_id query parameter is required."})
 
@@ -629,20 +743,27 @@ class ReportCardViewSet(viewsets.ModelViewSet):
 
         if user and hasattr(user, "user_roles"):
             roles = set(user.user_roles.values_list("role__code", flat=True))
-            if "student" in roles and not any(
-                r in roles for r in ["admin", "teacher", "principal"]
-            ):
+            is_student = "student" in roles or getattr(user, "user_type", None) == "student"
+            is_guardian = "guardian" in roles or getattr(user, "user_type", None) == "guardian"
+            is_staff = any(r in roles for r in ["admin", "teacher", "principal", "staff"])
+
+            if is_student and not is_staff:
                 stu_profile = getattr(user, "student_profile", None)
-                if not stu_profile:
+                stu_id = stu_profile.id if stu_profile else None
+                if not stu_id:
+                    from apps.students.models import Student
+
+                    stu = Student.objects.filter(phone=user.phone, institution_id=inst_id).first()
+                    if stu:
+                        stu_id = stu.id
+                if not stu_id:
                     return qs.none()
                 qs = qs.filter(
-                    student_id=stu_profile.id,
+                    student_id=stu_id,
                     exam__publication__is_published=True,
                     exam__publication__is_visible_to_students=True,
                 )
-            elif "guardian" in roles and not any(
-                r in roles for r in ["admin", "teacher", "principal"]
-            ):
+            elif is_guardian and not is_staff:
                 guardians = (
                     list(user.guardian_profiles.all()) if hasattr(user, "guardian_profiles") else []
                 )
@@ -650,6 +771,16 @@ class ReportCardViewSet(viewsets.ModelViewSet):
                 for g in guardians:
                     if hasattr(g, "students"):
                         wards.extend(list(g.students.values_list("id", flat=True)))
+                if not wards:
+                    from apps.guardians.models import Guardian
+                    from apps.students.models import StudentGuardian
+
+                    g_objs = Guardian.objects.filter(phone=user.phone, institution_id=inst_id)
+                    wards = list(
+                        StudentGuardian.objects.filter(guardian__in=g_objs).values_list(
+                            "student_id", flat=True
+                        )
+                    )
                 qs = qs.filter(
                     student_id__in=wards,
                     exam__publication__is_published=True,
@@ -660,7 +791,7 @@ class ReportCardViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ["list", "retrieve", "download"]:
-            return [IsAuthenticated(), CanViewResults()]
+            return [IsAuthenticated(), CanViewResultsOrSelf()]
         if self.action in ["generate", "bulk_zip", "create", "destroy"]:
             return [IsAuthenticated(), CanCalculateResults()]
         return [DenyAll()]
@@ -747,15 +878,28 @@ class ResultPublicationViewSet(viewsets.ModelViewSet):
         inst_id = getattr(user, "institution_id", None)
         if not inst_id:
             return ResultPublication.objects.none()
-        return (
+        qs = (
             ResultPublication.objects.filter(institution_id=inst_id, is_deleted=False)
-            .select_related("exam")
+            .select_related("exam", "exam__session")
             .order_by("-published_at")
         )
 
+        if user and hasattr(user, "user_roles"):
+            roles = set(user.user_roles.values_list("role__code", flat=True))
+            is_student = "student" in roles or getattr(user, "user_type", None) == "student"
+            is_guardian = "guardian" in roles or getattr(user, "user_type", None) == "guardian"
+            is_staff = any(r in roles for r in ["admin", "teacher", "principal", "staff"])
+
+            if is_student and not is_staff:
+                qs = qs.filter(is_published=True, is_visible_to_students=True)
+            elif is_guardian and not is_staff:
+                qs = qs.filter(is_published=True, is_visible_to_guardians=True)
+
+        return qs
+
     def get_permissions(self):
         if self.action in ["list", "retrieve"]:
-            return [IsAuthenticated(), CanViewResults()]
+            return [IsAuthenticated(), CanViewResultsOrSelf()]
         if self.action in ["approve", "publish", "unpublish"]:
             return [IsAuthenticated(), CanPublishResults()]
         return [DenyAll()]

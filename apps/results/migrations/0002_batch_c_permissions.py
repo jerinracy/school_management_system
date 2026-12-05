@@ -6,16 +6,16 @@ from django.db import migrations
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("results", "0001_initial"),
+        ("results", "0002_resultpublication_reportcard_tabulationsheet"),
     ]
 
     operations = [
         migrations.AlterModelOptions(
-            name='examresult',
+            name="examresult",
             options={
                 "permissions": [
                     ("calculate_results", "Can calculate results"),
-            ("publish_results", "Can publish results"),
+                    ("publish_results", "Can publish results"),
                 ]
             },
         ),

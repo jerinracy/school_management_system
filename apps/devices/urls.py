@@ -3,6 +3,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from apps.communications.views import FCMDeviceRegistrationView
 from apps.devices.views import (
     BiometricConsentViewSet,
     BiometricEnrollmentViewSet,
@@ -33,6 +34,9 @@ router.register("unmapped-punches", UnmappedPunchViewSet, basename="unmapped-pun
 urlpatterns = [
     path("", include(router.urls)),
     path("push/webhook/", GenericWebhookPushView.as_view(), name="generic-webhook"),
+    # FCM Mobile push device registration
+    path("fcm/", FCMDeviceRegistrationView.as_view(), name="fcm-register"),
+    path("fcm/<str:token>/", FCMDeviceRegistrationView.as_view(), name="fcm-deregister"),
     # Namespaced aliases for ADMS testing
     path("iclock/cdata", ZKTecoCdataView.as_view(), name="adms-cdata"),
     path("iclock/getrequest", ZKTecoGetRequestView.as_view(), name="adms-getrequest"),

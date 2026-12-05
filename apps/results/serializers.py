@@ -142,6 +142,8 @@ class ExamResultSerializer(serializers.ModelSerializer):
     class_level_name = serializers.CharField(source="enrollment.class_level.name", read_only=True)
     class_level = serializers.UUIDField(source="enrollment.class_level_id", read_only=True)
     section = serializers.UUIDField(source="enrollment.section_id", read_only=True)
+    subject_results = serializers.SerializerMethodField()
+    report_card_pdf_url = serializers.SerializerMethodField()
 
     class Meta:
         model = ExamResult
@@ -170,8 +172,40 @@ class ExamResultSerializer(serializers.ModelSerializer):
             "class_position",
             "status",
             "calculated_at",
+            "subject_results",
+            "report_card_pdf_url",
         ]
         read_only_fields = fields
+
+    def get_subject_results(self, obj: ExamResult):
+        from apps.results.models import SubjectResult
+
+        results = (
+            SubjectResult.objects.filter(
+                exam_id=obj.exam_id,
+                student_id=obj.student_id,
+                institution_id=obj.institution_id,
+                is_deleted=False,
+            )
+            .select_related("exam_subject__subject")
+            .order_by("exam_subject__subject__name_en")
+        )
+        return SubjectResultSerializer(results, many=True).data
+
+    def get_report_card_pdf_url(self, obj: ExamResult) -> str | None:
+        from apps.results.models import ReportCard
+
+        rc = ReportCard.objects.filter(
+            exam_id=obj.exam_id,
+            student_id=obj.student_id,
+            institution_id=obj.institution_id,
+            is_deleted=False,
+        ).first()
+        if rc and rc.pdf_file:
+            return rc.pdf_file.url
+        elif rc:
+            return f"/api/v1/results/report-cards/{rc.id}/download/"
+        return None
 
 
 class ExamResultCalculateSerializer(serializers.Serializer):
@@ -326,6 +360,9 @@ class ReportCardBulkZipSerializer(serializers.Serializer):
 
 class ResultPublicationSerializer(serializers.ModelSerializer):
     exam_name = serializers.CharField(source="exam.name", read_only=True)
+    name_en = serializers.CharField(source="exam.name", read_only=True)
+    name_bn = serializers.CharField(source="exam.name_bn", read_only=True, default="")
+    academic_year = serializers.CharField(source="exam.session.name", read_only=True, default="")
 
     class Meta:
         model = ResultPublication
@@ -333,6 +370,9 @@ class ResultPublicationSerializer(serializers.ModelSerializer):
             "id",
             "exam",
             "exam_name",
+            "name_en",
+            "name_bn",
+            "academic_year",
             "is_published",
             "published_at",
             "is_visible_to_guardians",

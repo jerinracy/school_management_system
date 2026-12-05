@@ -38,6 +38,12 @@ Legend:
 | **Task 28** | Dynamic Session Scoping for Students/Guardians, Copy Wizard Rollover Fix & Mobile Option A Sync | DONE | Task 06, Task 07, Task 27 | 2026-11-23 |
 | **Task 29** | Active Session Scoping for MyChildren, Mobile Not-Enrolled Warning Banner & Navigation De-duplication | DONE | Task 07, Task 28 | 2026-11-23 |
 | **Task 30** | Unenrolled Session Access Lock & Full Routine/Teacher/Chat Isolation | DONE | Task 07, Task 28, Task 29 | 2026-11-23 |
+| **Task 31** | Student Results Access Permissions & Subject Marks Breakdown Serialization | DONE | Task 11, Task 12, Task 13 | 2026-11-23 |
+| **Task 32** | Chat Thread Session Binding, Backfill & 404 Resolution | DONE | Task 16, Task 27 | 2026-11-23 |
+| **Task 33** | Firebase Admin SDK Integration, FCM Push Dispatch & Device Token Endpoints | DONE | Task 16, Task 24 | 2026-11-23 |
+| **Task 34** | Emergency Broadcast Push & Notice Delivery, 1-to-1 Chat Push Notifications | DONE | Task 16, Task 33 | 2026-11-23 |
+
+
 
 ---
 

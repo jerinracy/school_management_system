@@ -1,6 +1,6 @@
 """Batch C (P0 role permission fix) — declare Batch C custom permissions for fees. DRAFT, sandbox only."""
 
-from django.db import migrations
+from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
@@ -11,7 +11,7 @@ class Migration(migrations.Migration):
 
     operations = [
         migrations.AlterModelOptions(
-            name='payment',
+            name="payment",
             options={
                 "permissions": [
                     ("collect_payment", "Can collect payment at counter / online initiate"),
@@ -19,7 +19,7 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.AlterModelOptions(
-            name='invoice',
+            name="invoice",
             options={
                 "permissions": [
                     ("generate_invoice", "Can generate / issue invoices"),
@@ -27,7 +27,7 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.AlterModelOptions(
-            name='studentwaiver',
+            name="studentwaiver",
             options={
                 "permissions": [
                     ("approve_waiver", "Can approve / reject waivers"),
@@ -35,7 +35,7 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.AlterModelOptions(
-            name='refund',
+            name="refund",
             options={
                 "permissions": [
                     ("refund_payment", "Can request / approve / process refunds"),

@@ -190,3 +190,31 @@ class TestSMSAndPushDispatch:
         # Push and In-app should be created
         push_deliveries = [d for d in deliveries if d.channel == NotificationChannel.PUSH]
         assert len(push_deliveries) >= 1
+
+    def test_fcm_device_registration_endpoint(self, setup_data):
+        from rest_framework.test import APIClient
+
+        inst, _, user = setup_data
+        client = APIClient()
+        client.force_authenticate(user=user)
+
+        # POST registration with registration_id and type
+        resp = client.post(
+            "/api/v1/devices/fcm/",
+            {"registration_id": "test_token_xyz_999", "type": "android", "device_id": "phone-123"},
+            format="json",
+            HTTP_HOST="localhost",
+        )
+        assert resp.status_code == 200
+        token_obj = DeviceToken.objects.get(user=user, token="test_token_xyz_999")
+        assert token_obj.is_active is True
+        assert token_obj.device_id == "phone-123"
+
+        # DELETE registration
+        del_resp = client.delete(
+            f"/api/v1/devices/fcm/{token_obj.token}/",
+            HTTP_HOST="localhost",
+        )
+        assert del_resp.status_code == 204
+        token_obj.refresh_from_db()
+        assert token_obj.is_active is False

@@ -7,6 +7,7 @@ from rest_framework.test import APIClient
 from apps.academics.models import ClassLevel
 from apps.accounts.models import User
 from apps.communications.models import (
+    Notice,
     NoticeAudience,
 )
 from apps.communications.services.chat_service import get_or_create_chat_thread, send_chat_message
@@ -398,6 +399,21 @@ class TestTeacherGuardianChat:
         assert webhook_resp.status_code == status.HTTP_200_OK
         assert webhook_resp.data["status"] == "ok"
 
+        # 9. Verify thread with null session is accessible without 404
+        from apps.communications.models import ChatThread
+
+        null_session_thread = ChatThread.objects.create(
+            institution=inst,
+            teacher=teacher_staff,
+            student=student,
+            thread_type=ChatThread.ThreadType.TEACHER_STUDENT,
+            session_id=None,
+        )
+        null_msgs_resp = student_client.get(
+            f"/api/v1/communications/chat/threads/{null_session_thread.id}/messages/"
+        )
+        assert null_msgs_resp.status_code == status.HTTP_200_OK
+
 
 @pytest.mark.django_db
 class TestEmergencyAlerts:
@@ -437,3 +453,24 @@ class TestEmergencyAlerts:
         assert resp.status_code == status.HTTP_201_CREATED
         assert resp.data["total_recipients"] >= 3
         assert resp.data["successful_deliveries"] >= 3
+
+        # Assert an emergency notice was also created on the notice board
+        assert Notice.objects.filter(
+            institution=inst, category="emergency", is_published=True
+        ).exists()
+
+        # Test emergency alert with push channel
+        push_resp = client.post(
+            "/api/v1/communications/emergency-alerts/",
+            {
+                "title": "Earthquake Drill",
+                "message_bn": "ভূমিকম্প মহড়া অনুষ্ঠিত হবে।",
+                "message_en": "Earthquake drill scheduled.",
+                "severity": "warning",
+                "channels": ["push"],
+            },
+            format="json",
+        )
+        assert push_resp.status_code == status.HTTP_201_CREATED
+        assert push_resp.data["total_recipients"] >= 3
+        assert Notice.objects.filter(title_en="Earthquake Drill").exists()

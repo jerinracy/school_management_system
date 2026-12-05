@@ -6,16 +6,16 @@ from django.db import migrations
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("exams", "0001_initial"),
+        ("exams", "0002_seed_standard_exam_types"),
     ]
 
     operations = [
         migrations.AlterModelOptions(
-            name='markentry',
+            name="markentry",
             options={
                 "permissions": [
                     ("enter_marks", "Can enter marks"),
-            ("lock_marks", "Can lock marks"),
+                    ("lock_marks", "Can lock marks"),
                 ]
             },
         ),

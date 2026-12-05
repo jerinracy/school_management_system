@@ -1,9 +1,11 @@
 """Push notification service for Firebase Cloud Messaging (FCM)."""
 
 import logging
+import os
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from django.conf import settings
 from django.utils import timezone
 
 from apps.communications.models import (
@@ -34,13 +36,108 @@ class FCMMockClient:
         return True, message_id, None
 
 
-_fcm_client = FCMMockClient()
+class FirebaseAdminClient:
+    """Production FCM client using Firebase Admin SDK."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    def send_to_token(
+        self, token: str, title: str, body: str, data: dict[str, Any] | None = None
+    ) -> tuple[bool, str | None, str | None]:
+        from firebase_admin import exceptions, messaging
+
+        data_payload = {str(k): str(v) for k, v in (data or {}).items()}
+        data_payload.setdefault("title", title)
+        data_payload.setdefault("body", body)
+        category = data_payload.get("category", "general")
+        channel_map = {
+            "emergency": "emergency_channel",
+            "attendance": "attendance_channel",
+            "fees": "fees_channel",
+            "academics": "academics_channel",
+            "homework": "academics_channel",
+            "chat": "notices_channel",
+            "message": "notices_channel",
+            "notices": "notices_channel",
+            "general": "notices_channel",
+        }
+        channel_id = channel_map.get(category, "notices_channel")
+
+        try:
+            message = messaging.Message(
+                notification=messaging.Notification(
+                    title=title,
+                    body=body,
+                ),
+                data=data_payload,
+                token=token,
+                android=messaging.AndroidConfig(
+                    priority=(
+                        "high"
+                        if category in ("emergency", "attendance", "chat", "message")
+                        else "normal"
+                    ),
+                    notification=messaging.AndroidNotification(
+                        channel_id=channel_id,
+                        sound="default",
+                        default_vibrate_timings=True,
+                    ),
+                ),
+                apns=messaging.APNSConfig(
+                    payload=messaging.APNSPayload(
+                        aps=messaging.Aps(sound="default", badge=1),
+                    ),
+                ),
+            )
+            msg_id = messaging.send(message, app=self.app)
+            logger.info("[FCM PUSH] Delivered to token %s... | Message ID: %s", token[:15], msg_id)
+            return True, msg_id, None
+        except (messaging.UnregisteredError, messaging.SenderIdMismatchError) as exc:
+            logger.warning("[FCM PUSH] Stale or invalid registration token %s: %s", token[:15], exc)
+            return False, None, "InvalidRegistration"
+        except exceptions.FirebaseError as exc:
+            logger.error("[FCM PUSH] Firebase error sending to token %s: %s", token[:15], exc)
+            return False, None, str(exc)
+        except Exception as exc:
+            logger.exception("[FCM PUSH] Unexpected error sending to token %s: %s", token[:15], exc)
+            return False, None, str(exc)
+
+
+def _initialize_fcm_client() -> Any:
+    """Initialize Firebase Admin Client if credentials exist, else mock."""
+    credentials_path = getattr(settings, "FIREBASE_CREDENTIALS_PATH", "")
+    if credentials_path and os.path.exists(credentials_path):
+        try:
+            import firebase_admin
+            from firebase_admin import credentials
+
+            app_name = "school_ms_fcm"
+            try:
+                app = firebase_admin.get_app(app_name)
+            except ValueError:
+                cred = credentials.Certificate(credentials_path)
+                app = firebase_admin.initialize_app(cred, name=app_name)
+            logger.info("Firebase Admin initialized successfully using %s", credentials_path)
+            return FirebaseAdminClient(app)
+        except Exception as exc:
+            logger.error("Failed to initialize Firebase Admin SDK: %s. Using FCMMockClient.", exc)
+            return FCMMockClient()
+    return FCMMockClient()
+
+
+_fcm_client = _initialize_fcm_client()
 
 
 def set_fcm_client(client: Any) -> None:
     """Override FCM client (e.g. in test suites)."""
     global _fcm_client
     _fcm_client = client
+
+
+def get_fcm_client() -> Any:
+    """Retrieve current FCM client."""
+    return _fcm_client
 
 
 def send_push_notification(

@@ -88,21 +88,28 @@ def send_chat_message(
         try:
             from apps.communications.services.push_service import send_push_notification
 
-            sender_name = (
-                getattr(sender, "full_name", "")
-                or getattr(sender, "username", "")
-                or getattr(sender, "phone", "Teacher")
-            )
+            subject_suffix = f" • {thread.subject}" if getattr(thread, "subject", None) else ""
+            if sender.id == teacher_user_id:
+                sender_name = (
+                    f"👨‍🏫 {getattr(sender, 'full_name', '') or sender.username}{subject_suffix}"
+                )
+            else:
+                sender_name = f"💬 {getattr(sender, 'full_name', '') or sender.username}"
+
             send_push_notification(
                 institution=thread.institution,
                 user=recipient_user,
                 title=str(sender_name),
-                body=content.strip()[:120],
+                body=content.strip(),
                 data={
                     "type": "chat",
+                    "category": "chat",
                     "thread_id": str(thread.id),
                     "sender_id": str(sender.id),
                     "thread_type": str(thread.thread_type),
+                    "entity_id": str(thread.id),
+                    "title": str(sender_name),
+                    "body": content.strip(),
                 },
             )
         except Exception as exc:
